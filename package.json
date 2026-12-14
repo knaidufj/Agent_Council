@@ -1,0 +1,15 @@
+{
+  "name": "agent-council",
+  "version": "1.0.0",
+  "description": "A local desktop app where several AI agents plan, debate, review and complete tasks together, running on Ollama.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/mock-run.js"
+  },
+  "author": "Kartik",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^33.0.0"
+  }
+}

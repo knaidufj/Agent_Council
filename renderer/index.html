@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:;" />
+  <title>Agent Council</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="brand"><span class="dot"></span>Agent Council</div>
+
+    <section>
+      <h3>Models</h3>
+      <div id="ollamaStatus" class="status">Checking Ollama…</div>
+      <label>Lead model <small>(planner, judge, critic)</small>
+        <select id="leadModel"></select></label>
+      <label>Worker model <small>(specialists, debaters, maker)</small>
+        <select id="workerModel"></select></label>
+      <button id="refreshModels" class="ghost">Refresh models</button>
+    </section>
+
+    <section>
+      <h3>Workspace</h3>
+      <div id="workspacePath" class="path">Not set</div>
+      <div class="row">
+        <button id="chooseWorkspace" class="ghost">Choose folder</button>
+        <button id="openWorkspace" class="ghost">Open</button>
+      </div>
+    </section>
+
+    <section>
+      <h3>Tools</h3>
+      <label class="check"><input type="checkbox" data-tool="read_file" /> Read files</label>
+      <label class="check"><input type="checkbox" data-tool="write_file" /> Write files</label>
+      <label class="check"><input type="checkbox" data-tool="web_search" /> Web search</label>
+      <label class="check"><input type="checkbox" data-tool="fetch_url" /> Open web pages</label>
+      <label class="check"><input type="checkbox" data-tool="run_code" /> Run code</label>
+      <label class="check warn"><input type="checkbox" id="autoApproveCode" /> Run code without asking</label>
+    </section>
+
+    <details>
+      <summary>Advanced</summary>
+      <label>Ollama URL <input id="ollamaUrl" type="text" /></label>
+      <label>SearXNG URL <small>(optional, better search)</small><input id="searxngUrl" type="text" placeholder="http://localhost:8888" /></label>
+      <label>Context size (tokens) <input id="numCtx" type="number" min="2048" step="1024" /></label>
+      <label>Temperature <input id="temperature" type="number" min="0" max="2" step="0.1" /></label>
+      <label>Max plan steps (team) <input id="maxSteps" type="number" min="1" max="8" /></label>
+      <label>Max tool calls per agent <input id="maxToolSteps" type="number" min="1" max="20" /></label>
+      <label>Debaters <input id="debaters" type="number" min="2" max="4" /></label>
+      <label>Debate rounds <input id="debateRounds" type="number" min="1" max="4" /></label>
+      <label>Max review rounds <input id="reviewRounds" type="number" min="1" max="6" /></label>
+      <label>Code time limit (s) <input id="codeTimeoutSec" type="number" min="5" max="600" /></label>
+      <label class="check"><input type="checkbox" id="teamReview" /> Reviewer checks team work</label>
+      <label class="check"><input type="checkbox" id="debateWebSearch" /> Debaters can search</label>
+      <label class="check"><input type="checkbox" id="think" /> Show model thinking (thinking models only)</label>
+    </details>
+  </aside>
+
+  <main>
+    <header>
+      <div class="modes" id="modes">
+        <button data-mode="team" class="active" title="A planner splits the job, specialists do the steps, a reviewer checks">Team</button>
+        <button data-mode="debate" title="Agents argue different sides, then a judge decides">Debate</button>
+        <button data-mode="review" title="A maker drafts, a critic pushes back until it's right">Review loop</button>
+      </div>
+      <div class="row">
+        <button id="saveTranscript" class="ghost">Save transcript</button>
+        <button id="newSession" class="ghost">New session</button>
+      </div>
+    </header>
+
+    <div id="feed">
+      <div class="empty" id="emptyState">
+        <h1>Give the council a task.</h1>
+        <p><b>Team</b> splits work across a researcher, coder, writer and analyst. <b>Debate</b> argues a question from several sides. <b>Review loop</b> keeps improving one piece of work until a critic approves it.</p>
+      </div>
+    </div>
+
+    <footer>
+      <textarea id="task" rows="3" placeholder="e.g. Research frozen fries suppliers in NZ and Australia, compare prices, and save a summary table to suppliers.md"></textarea>
+      <div class="actions">
+        <span id="runState"></span>
+        <button id="stop" class="danger" disabled>Stop</button>
+        <button id="run" class="primary">Run ⏎</button>
+      </div>
+    </footer>
+  </main>
+
+  <div id="approval" class="modal hidden">
+    <div class="card">
+      <h2><span id="apAgent"></span> wants to run <span id="apLang"></span> code</h2>
+      <p>It will run inside your workspace folder with your user permissions. Read it before allowing.</p>
+      <pre id="apCode"></pre>
+      <div class="row end">
+        <button id="apDeny" class="ghost">Don't run</button>
+        <button id="apAllow" class="primary">Run it</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

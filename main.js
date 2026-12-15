@@ -9,6 +9,8 @@ const { Brain } = require('./src/brain');
 const { Router } = require('./src/providers/router');
 const { PRESETS } = require('./src/providers/presets');
 const openaiApi = require('./src/providers/openai');
+const anthropicApi = require('./src/providers/anthropic');
+const apiFor = (p) => (PRESETS[p.preset]?.api === 'anthropic' ? anthropicApi : openaiApi);
 
 const DEFAULTS = {
   ollamaUrl: 'http://127.0.0.1:11434',
@@ -35,13 +37,19 @@ const DEFAULTS = {
   logTasks: true,
   memoryTopK: 8,
   // Cloud GPU services, tried in this order before this PC. Add a free key to switch one on.
-  providers: ['nvidia', 'gemini', 'groq', 'openrouter', 'cerebras'].map((id) => ({
-    id, preset: id, name: PRESETS[id].name, baseUrl: PRESETS[id].baseUrl, enabled: true,
-    fastModel: '', powerModel: '', fastPower: null, powerPower: null,
-  })),
+  // Claude is last in the list, so easy tasks use the free services first; its top strength
+  // means hard tasks go to Claude first. Its daily budget stops spending when reached.
+  providers: ['nvidia', 'gemini', 'groq', 'openrouter', 'cerebras', 'anthropic'].map(newProvider),
   keys: {}, // encrypted API keys
   enabledTools: { list_files: true, read_file: true, write_file: true, web_search: true, fetch_url: true, run_code: true },
 };
+
+function newProvider(id) {
+  return {
+    id, preset: id, name: PRESETS[id].name, baseUrl: PRESETS[id].baseUrl, enabled: true,
+    fastModel: '', powerModel: '', fastPower: null, powerPower: null, ...(PRESETS[id].defaults || {}),
+  };
+}
 
 let win;
 let settings;
@@ -58,7 +66,10 @@ const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
 function loadSettings() {
   try {
     const saved = JSON.parse(fs.readFileSync(settingsPath(), 'utf8'));
-    return { ...DEFAULTS, ...saved, enabledTools: { ...DEFAULTS.enabledTools, ...(saved.enabledTools || {}) }, providers: saved.providers || DEFAULTS.providers, keys: saved.keys || {} };
+    const providers = saved.providers || DEFAULTS.providers;
+    // Add services that were introduced after these settings were saved (e.g. Claude).
+    for (const id of ['anthropic']) if (!providers.some((p) => p.preset === id)) providers.push(newProvider(id));
+    return { ...DEFAULTS, ...saved, enabledTools: { ...DEFAULTS.enabledTools, ...(saved.enabledTools || {}) }, providers, keys: saved.keys || {} };
   } catch {
     return { ...DEFAULTS };
   }
@@ -88,7 +99,11 @@ function createWindow() {
 
 app.whenReady().then(() => {
   settings = loadSettings();
-  router = new Router(() => settings, getKey);
+  const spendFile = path.join(app.getPath('userData'), 'spend.json');
+  router = new Router(() => settings, getKey, {
+    load: () => { try { return JSON.parse(fs.readFileSync(spendFile, 'utf8')); } catch { return {}; } },
+    save: (d) => fs.writeFileSync(spendFile, JSON.stringify(d)),
+  });
   brain = new Brain(path.join(app.getPath('userData'), 'brain'), () => settings,
     (p) => { if (win && !win.isDestroyed()) win.webContents.send('brain:progress', p); });
   brain.router = router;
@@ -119,7 +134,7 @@ function setKey(id, key) {
 // The window never sees keys, only whether one is saved.
 const publicSettings = () => {
   const { keys, ...rest } = settings;
-  return { ...rest, providers: (settings.providers || []).map((p) => ({ ...p, hasKey: !!getKey(p.id) })), presets: Object.fromEntries(Object.entries(PRESETS).map(([k, v]) => [k, { name: v.name, baseUrl: v.baseUrl, keyUrl: v.keyUrl, note: v.note }])) };
+  return { ...rest, providers: (settings.providers || []).map((p) => ({ ...p, hasKey: !!getKey(p.id) })), presets: Object.fromEntries(Object.entries(PRESETS).map(([k, v]) => [k, { name: v.name, baseUrl: v.baseUrl, keyUrl: v.keyUrl, note: v.note, paid: !!v.paid }])) };
 };
 app.on('window-all-closed', () => app.quit());
 
@@ -142,7 +157,7 @@ ipcMain.handle('providers:models', async (_e, id) => {
   const p = (settings.providers || []).find((x) => x.id === id);
   if (!p) return { ok: false, error: 'Unknown provider' };
   try {
-    let models = await openaiApi.listModels(p.baseUrl, getKey(id));
+    let models = await apiFor(p).listModels(p.baseUrl, getKey(id));
     const filter = PRESETS[p.preset]?.modelFilter;
     if (filter) models = models.filter(filter);
     return { ok: true, models };
@@ -155,7 +170,7 @@ ipcMain.handle('providers:test', async (_e, id) => {
   if (!model) return { ok: false, error: 'Pick a model first.' };
   const t0 = Date.now();
   try {
-    const r = await openaiApi.chat({ baseUrl: p.baseUrl, apiKey: getKey(id), model, messages: [{ role: 'user', content: 'Reply with the single word: ready' }], temperature: 0, firstByteTimeoutMs: 30000 });
+    const r = await apiFor(p).chat({ baseUrl: p.baseUrl, apiKey: getKey(id), model, messages: [{ role: 'user', content: 'Reply with the single word: ready' }], temperature: 0, maxTokens: 2000, firstByteTimeoutMs: 30000 });
     return { ok: true, reply: (r.content || '').trim().slice(0, 60), ms: Date.now() - t0 };
   } catch (e) { return { ok: false, error: e.message.slice(0, 300) }; }
 });

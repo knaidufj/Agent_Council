@@ -48,12 +48,14 @@ async function runAgent({ name, role, color, tier = 'power', system, history, to
         onReset: () => emit({ type: 'agent_reset', id }),
       });
 
+      if (reply.cost) emit({ type: 'agent_cost', id, cost: reply.cost });
       const calls = (reply.tool_calls || []).map((c, i) => ({
         ...c,
         id: c.id || `call_${id}_${step}_${i}`,
         function: { name: c.function?.name, arguments: parseArgs(c.function?.arguments) },
       }));
-      messages.push({ role: 'assistant', content: reply.content, tool_calls: calls.length ? calls : undefined });
+      messages.push({ role: 'assistant', content: reply.content, tool_calls: calls.length ? calls : undefined,
+        anthropicBlocks: reply.anthropicBlocks }); // Claude needs its own blocks (incl. thinking) sent back during tool use
 
       if (!calls.length) { finalText = reply.content; break; }
 

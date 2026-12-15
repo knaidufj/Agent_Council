@@ -242,6 +242,14 @@ api.onEvent((ev) => {
       }
       break;
     }
+    case 'agent_cost': {
+      const a = agents[ev.id]; if (!a) break;
+      a.cost = (a.cost || 0) + ev.cost;
+      let c = a.el.querySelector('.cost');
+      if (!c) { c = document.createElement('span'); c.className = 'model cost'; a.el.querySelector('.who').appendChild(c); }
+      c.textContent = `~$${a.cost < 0.01 ? a.cost.toFixed(4) : a.cost.toFixed(2)}`;
+      break;
+    }
     case 'agent_reset': {
       const a = agents[ev.id]; if (!a) break;
       a.text = ''; a.thinking = ''; queueRender(ev.id);
@@ -463,7 +471,8 @@ async function refreshCompute() {
     el.querySelector('.dot').className = 'dot ' + r.state.replace(' ', '-');
     el.querySelector('.nm').textContent = (r.id === 'local' ? '🖥 ' : '☁ ') + r.name;
     const cd = r.cooldowns[0];
-    el.querySelector('.st').textContent = (r.state === 'cooling' || r.state === 'partial') && cd ? `${cd.reason} · ${cd.minutesLeft}m` : STATE_TEXT[r.state] + (r.requestsToday ? ` · ${r.requestsToday} today` : '');
+    const spent = r.paid && r.spentToday ? ` · $${r.spentToday.toFixed(2)}${r.dailyBudget != null ? `/${Number(r.dailyBudget).toFixed(0)}` : ''}` : '';
+    el.querySelector('.st').textContent = (r.state === 'cooling' || r.state === 'partial') && cd ? `${cd.reason} · ${cd.minutesLeft}m` : STATE_TEXT[r.state] + (r.requestsToday ? ` · ${r.requestsToday} today` : '') + spent;
     el.title = r.cooldowns.map((c) => `${c.model === '*' ? 'all models' : c.model}: ${c.reason}${c.detail ? ` (${c.detail})` : ''}`).join('\n');
     box.appendChild(el);
   });
@@ -505,6 +514,9 @@ function renderProviders() {
         <label>Power model <small>(hard tasks)</small><select class="power"></select></label>
         <label>Strength<input class="powerp" type="number" min="1" max="10"></label>
       </div>
+      ${preset.paid ? `<div class="grid budget">
+        <label>Daily spending cap (US$)<input class="cap" type="number" min="0" step="0.5"></label>
+        <div class="spent muted"></div></div>` : ''}
       <div class="row testrow"><button class="ghost test">Test</button><span class="msg"></span></div>`;
     card.querySelector('.title').textContent = `${idx + 1}. ${p.name}`;
     card.querySelector('.note').textContent = preset.note || '';
@@ -565,6 +577,15 @@ function renderProviders() {
     card.querySelector('.power').onchange = (e) => update({ powerModel: e.target.value });
     card.querySelector('.fastp').onchange = (e) => update({ fastPower: e.target.value ? Number(e.target.value) : null });
     card.querySelector('.powerp').onchange = (e) => update({ powerPower: e.target.value ? Number(e.target.value) : null });
+    if (preset.paid) {
+      card.querySelector('.cap').value = p.dailyBudget ?? '';
+      card.querySelector('.cap').placeholder = 'no cap';
+      card.querySelector('.cap').onchange = (e) => update({ dailyBudget: e.target.value === '' ? null : Number(e.target.value) });
+      api.providers.status().then((rows) => {
+        const r = rows.find((x) => x.id === p.id);
+        if (r) card.querySelector('.spent').textContent = `Spent about $${r.spentToday.toFixed(2)} today · $${r.spentMonth.toFixed(2)} this month (estimated from token counts)`;
+      });
+    }
     card.querySelector('.test').onclick = async () => {
       say('Testing…');
       const r = await api.providers.test(p.id);
@@ -583,6 +604,9 @@ $('addCustom').addEventListener('click', async () => {
 // Same rough strength guess as the main process (1-10), used to suggest models.
 function guessPower(id) {
   const s = id.toLowerCase();
+  if (/claude-(fable|mythos|opus)/.test(s)) return 10;
+  if (/claude-sonnet/.test(s)) return 9;
+  if (/claude-haiku/.test(s)) return 7;
   if (/embed|whisper|tts|guard|rerank|moderation/.test(s)) return 0;
   if (/(^|[-/])pro([-.]|$)|ultra|opus|405b|671b|deepseek-(v3|v4|r1)|kimi|qwen3?[.-]?(235|480)|nemotron.*(ultra|super)|gpt-oss-120b/.test(s)) return 9;
   const m = s.match(/(\d+(?:\.\d+)?)b\b/);

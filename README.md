@@ -60,7 +60,14 @@ Every agent asks for either a **fast** model (easy work, the front-desk Assistan
 | Groq | Groq LPU chips | Per-minute and per-day limits per model |
 | OpenRouter | Various providers | Only `:free` models are listed, so nothing is charged |
 | Cerebras | Cerebras chips | Daily allowance |
+| **Claude (Anthropic)** | Anthropic | **Paid** per use with prepaid Claude Console credits; daily spending cap built in (see below) |
 | Custom | Anything OpenAI-compatible | e.g. a rented GPU server or another PC running Ollama (`http://IP:11434/v1`) |
+
+**Claude.** Claude is set up out of the box with **Opus 5.5** as its power model (strength 10) and **Haiku 5.5** as its fast model. Because it has the top strength, **hard tasks go to Claude first**; easy tasks and the brain's upkeep use the free services first, since Claude is last in the list. To switch it on: create a key at platform.claude.com (API keys), add credits in the Claude Console, paste the key in ☁ Manage cloud GPUs. API use is billed separately from a Claude.ai subscription.
+
+- **Daily spending cap** (default US$2): when the estimated spend for the day reaches it, Claude pauses until the next day (UTC) and the free services take over. The estimate uses token counts and Anthropic's published prices; check the Claude Console for actual billing. One request can go slightly past the cap.
+- Spend today and this month show in the left panel, in the Claude card, and on each agent that used Claude.
+- For the very hardest work you can pick **claude-fable-5-2** as the power model (about twice Opus's price).
 
 **Why not Google Colab?** Colab's free tier doesn't allow running a model there as a server for another app (its rules ban remote proxies and bypassing the notebook to use a separate interface), and such sessions get shut down. The services above are designed for exactly this use.
 
@@ -109,7 +116,7 @@ Every agent asks for either a **fast** model (easy work, the front-desk Assistan
 main.js              Electron main process: window, settings, runs tasks
 preload.js           Safe bridge between the window and main process
 src/ollama.js        Streaming client for Ollama's /api/chat (this PC)
-src/providers/       Cloud services: presets, OpenAI-format client, and the Router (order, cool-downs, fail-over)
+src/providers/       Cloud services: presets, OpenAI-format client, native Claude client, and the Router (order, cool-downs, fail-over, spending caps)
 src/tools.js         File, web and code tools + workspace sandbox
 src/agent.js         One agent: think → call tools → read results → answer
 src/orchestrator.js  Auto (Assistant + escalation), Direct, Deep, Team, Debate and Review loop

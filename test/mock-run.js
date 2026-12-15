@@ -20,6 +20,47 @@ function fakeEmbed(text) {
   return v;
 }
 
+// ---- fake Claude API: streams a thinking block + a tool call, then insists the thinking block is sent back ----
+const claudeLog = [];
+function claudeMock(req, b, res) {
+  if (req.headers['x-api-key'] !== 'test-key' || !req.headers['anthropic-version']) { res.writeHead(401); return res.end('{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'); }
+  if (req.url.endsWith('/models?limit=100')) { res.writeHead(200); return res.end(JSON.stringify({ data: [{ id: 'claude-opus-5-5' }, { id: 'claude-haiku-5-5' }] })); }
+  claudeLog.push(b);
+  const lastUser = b.messages[b.messages.length - 1];
+  const hasToolResult = lastUser.content.some((c) => c.type === 'tool_result');
+  if (hasToolResult) {
+    const prev = b.messages[b.messages.length - 2];
+    const th = prev.content.find((c) => c.type === 'thinking');
+    if (!th || th.signature !== 'sig123' || !prev.content.some((c) => c.type === 'tool_use' && c.id === 'toolu_1')) {
+      res.writeHead(400); return res.end('{"type":"error","error":{"type":"invalid_request_error","message":"thinking block missing"}}');
+    }
+  }
+  if ('temperature' in b) { res.writeHead(400); return res.end('{"type":"error","error":{"type":"invalid_request_error","message":"temperature not allowed"}}'); }
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  const ev = (o) => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
+  ev({ type: 'message_start', message: { usage: { input_tokens: 1000, output_tokens: 1 } } });
+  const wantsTool = !hasToolResult && (b.tools || []).some((t) => t.name === 'list_files') && /Expert/.test(b.system || '');
+  let i = 0;
+  ev({ type: 'content_block_start', index: i, content_block: { type: 'thinking', thinking: '' } });
+  ev({ type: 'content_block_delta', index: i, delta: { type: 'thinking_delta', thinking: 'Let me check the files.' } });
+  ev({ type: 'content_block_delta', index: i, delta: { type: 'signature_delta', signature: 'sig123' } });
+  ev({ type: 'content_block_stop', index: i++ });
+  if (wantsTool) {
+    ev({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: 'toolu_1', name: 'list_files', input: {} } });
+    ev({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: '{"pa' } });
+    ev({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: 'th":"."}' } });
+    ev({ type: 'content_block_stop', index: i++ });
+  } else {
+    const txt = b.system && /JSON object/.test(b.system) ? '{"memories":[]}' : (hasToolResult ? 'Claude finished after reading the files.' : 'Claude says hello.');
+    ev({ type: 'content_block_start', index: i, content_block: { type: 'text', text: '' } });
+    ev({ type: 'content_block_delta', index: i, delta: { type: 'text_delta', text: txt } });
+    ev({ type: 'content_block_stop', index: i++ });
+  }
+  ev({ type: 'message_delta', delta: { stop_reason: wantsTool ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 500 } });
+  ev({ type: 'message_stop' });
+  res.end();
+}
+
 let calls = 0;
 let cloudDown = false;          // when true every cloud service fails
 const served = { busy: 0, good: 0, local: 0 };
@@ -32,6 +73,7 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ embeddings: b.input.map(fakeEmbed) }));
     }
+    if (req.url.startsWith('/claude/')) return claudeMock(req, b, res);
     const isOpenAI = req.url.includes('/chat/completions');
     if (req.url.endsWith('/models')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -199,6 +241,32 @@ server.listen(0, async () => {
     await orchestrator.run('direct', 'private question', ctx({ localOnly: true }));
     assert(served.good === g0 && events.filter((e) => e.type === 'agent_model').every((e) => e.kind === 'local'));
     console.log('✓ private mode stayed on this PC');
+
+    // --- Claude: leads hard tasks, keeps its thinking blocks during tool use, tracks spend, stops at the cap ---
+    settings.providers.push({ id: 'claude', preset: 'anthropic', name: 'Claude', baseUrl: `${base}/claude/v1`, enabled: true,
+      fastModel: 'claude-haiku-5-5', powerModel: 'claude-opus-5-5', fastPower: 7, powerPower: 10, dailyBudget: 2 });
+    router.resetCooldowns();
+    assert.strictEqual(router.order('power')[0].model, 'claude-opus-5-5', 'Claude Opus leads hard tasks');
+    assert(router.order('fast')[0].providerName !== 'Claude', 'easy tasks use the free services first');
+    console.log('✓ Claude leads hard tasks:', router.order('power').slice(0, 3).map((e) => `${e.providerName}:${e.model}`).join(' → '), '…');
+    events.length = 0;
+    const claudeOut = await orchestrator.run('deep', 'Hard: check the workspace', ctx());
+    assert.strictEqual(claudeOut, 'Claude finished after reading the files.');
+    assert(events.some((e) => e.type === 'tool_result' && e.tool === 'list_files'), 'Claude used a tool');
+    assert(events.some((e) => e.type === 'thinking'), "Claude's thinking is shown");
+    const spent = router.spentToday('claude');
+    // 2 calls × (1000 in × $4 + 500 out × $20) / 1M = $0.028
+    assert(Math.abs(spent - 0.028) < 1e-9, `spend should be $0.028, got ${spent}`);
+    console.log(`✓ Claude ran a tool loop with its thinking blocks sent back; spend tracked: $${spent.toFixed(3)}`);
+    settings.providers.at(-1).dailyBudget = 0.02;
+    events.length = 0;
+    await orchestrator.run('deep', 'Hard: another task', ctx());
+    const pick = events.find((e) => e.type === 'agent_model');
+    assert(pick.provider !== 'Claude', 'over budget → Claude skipped');
+    const st = router.status().find((r) => r.id === 'claude');
+    assert(st.state === 'cooling' && /budget/i.test(st.cooldowns[0].reason));
+    console.log(`✓ daily cap reached → Claude paused (${st.cooldowns[0].reason}); task went to ${pick.provider}:${pick.model}`);
+    settings.providers.pop();
 
     // --- learning ---
     const saved = await brain.rememberFromTask('Find fries prices', 'Fries are FJD 3.10/kg landed.');

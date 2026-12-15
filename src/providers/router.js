@@ -10,15 +10,18 @@
 // A "power" request goes to the strongest model still available.
 
 const openai = require('./openai');
+const anthropic = require('./anthropic');
 const ollama = require('../ollama');
-const { guessPower } = require('./presets');
+const { guessPower, costOf, PRESETS } = require('./presets');
 
 const MIN = 60 * 1000;
 
 class Router {
-  constructor(getSettings, getKey) {
+  constructor(getSettings, getKey, spendStore = { load: () => ({}), save: () => {} }) {
     this.getSettings = getSettings;
     this.getKey = getKey;
+    this.spendStore = spendStore;
+    this.spend = spendStore.load() || {}; // { day: 'YYYY-MM-DD', byProvider: { id: dollars }, month: 'YYYY-MM', monthByProvider: {...} }
     this.cooldowns = new Map(); // "provider|model" or "provider|*" -> { until, reason }
     this.usage = {};            // providerId -> { day, requests }
   }
@@ -36,7 +39,7 @@ class Router {
           const model = p[`${tier}Model`];
           if (!model || seen.has(model)) continue;
           seen.add(model);
-          out.push({ kind: 'cloud', providerId: p.id, providerName: p.name, baseUrl: p.baseUrl, model, tier, power: Number(p[`${tier}Power`]) || guessPower(model) });
+          out.push({ kind: 'cloud', providerId: p.id, providerName: p.name, preset: p.preset, api: PRESETS[p.preset]?.api || 'openai', baseUrl: p.baseUrl, model, tier, power: Number(p[`${tier}Power`]) || guessPower(model) });
         }
       }
     }
@@ -61,7 +64,38 @@ class Router {
     return [...t(cloud, 'fast'), ...t(cloud, 'power'), ...t(local, 'fast'), ...t(local, 'power')];
   }
 
+  // ---------- spending (paid services) ----------
+  _today() { return new Date().toISOString().slice(0, 10); }
+  spentToday(providerId) {
+    if (this.spend.day !== this._today()) return 0;
+    return this.spend.byProvider?.[providerId] || 0;
+  }
+  spentThisMonth(providerId) {
+    if (this.spend.month !== this._today().slice(0, 7)) return 0;
+    return this.spend.monthByProvider?.[providerId] || 0;
+  }
+  _recordSpend(e, usage) {
+    const cost = costOf(e.preset, e.model, usage);
+    if (!cost) return 0;
+    const day = this._today(), month = day.slice(0, 7);
+    if (this.spend.day !== day) { this.spend.day = day; this.spend.byProvider = {}; }
+    if (this.spend.month !== month) { this.spend.month = month; this.spend.monthByProvider = {}; }
+    this.spend.byProvider[e.providerId] = (this.spend.byProvider[e.providerId] || 0) + cost;
+    this.spend.monthByProvider[e.providerId] = (this.spend.monthByProvider[e.providerId] || 0) + cost;
+    this.spendStore.save(this.spend);
+    return cost;
+  }
+  _overBudget(e) {
+    if (e.kind !== 'cloud' || !PRESETS[e.preset]?.paid) return null;
+    const p = (this.getSettings().providers || []).find((x) => x.id === e.providerId);
+    const cap = Number(p?.dailyBudget);
+    if (!cap && cap !== 0) return null;
+    return this.spentToday(e.providerId) >= cap ? { reason: `Daily budget reached ($${cap.toFixed(2)})` } : null;
+  }
+
   coolingDown(e) {
+    const over = this._overBudget(e);
+    if (over) return over;
     const now = Date.now();
     for (const k of [`${e.providerId}|${e.model}`, `${e.providerId}|*`]) {
       const c = this.cooldowns.get(k);
@@ -76,7 +110,7 @@ class Router {
     let scope = 'model', ms = 2 * MIN, reason = 'Error';
     if (e.kind === 'local') { scope = 'provider'; ms = 0.5 * MIN; reason = 'Ollama not reachable'; }
     else if (st === 401 || (st === 403 && /key|auth|permission|credential/i.test(msg))) { scope = 'provider'; ms = 60 * MIN; reason = 'API key rejected'; }
-    else if (st === 402 || /credit|billing|payment/i.test(msg)) { scope = 'provider'; ms = 6 * 60 * MIN; reason = 'Out of free credits'; }
+    else if (st === 402 || /credit|billing|payment/i.test(msg)) { scope = 'provider'; ms = 6 * 60 * MIN; reason = 'Out of credits'; }
     else if (st === 429) {
       const daily = /day|daily|quota|exhaust|RPD|TPD/i.test(msg);
       ms = err.retryAfterSec ? Math.max(err.retryAfterSec * 1000, 10000) : daily ? 60 * MIN : 1 * MIN;
@@ -125,10 +159,12 @@ class Router {
       const wrap = (fn) => fn && ((t) => { streamed = true; fn(t); });
       try {
         this._count(e.providerId);
-        const reply = e.kind === 'local'
-          ? await ollama.chat({ ...req, baseUrl: e.baseUrl, model: e.model, numCtx: s.numCtx, onToken: wrap(req.onToken), onThinking: wrap(req.onThinking) })
-          : await openai.chat({ ...req, baseUrl: e.baseUrl, apiKey: this.getKey(e.providerId), model: e.model, onToken: wrap(req.onToken), onThinking: wrap(req.onThinking) });
-        return { ...reply, entry: e };
+        const common = { ...req, baseUrl: e.baseUrl, model: e.model, onToken: wrap(req.onToken), onThinking: wrap(req.onThinking) };
+        const reply = e.kind === 'local' ? await ollama.chat({ ...common, numCtx: s.numCtx })
+          : e.api === 'anthropic' ? await anthropic.chat({ ...common, apiKey: this.getKey(e.providerId) })
+          : await openai.chat({ ...common, apiKey: this.getKey(e.providerId) });
+        const cost = this._recordSpend(e, reply.usage);
+        return { ...reply, entry: e, cost };
       } catch (err) {
         if (req.signal && req.signal.aborted) throw err;
         if (e.kind === 'local' && /Ollama error 4\d\d/.test(err.message)) {
@@ -159,7 +195,12 @@ class Router {
       else if (!p.fastModel && !p.powerModel) state = 'no model';
       else if (cds.some((c) => c.model === '*') || (cds.length && cds.length >= [p.fastModel, p.powerModel].filter(Boolean).length)) state = 'cooling';
       else if (cds.length) state = 'partial';
-      return { id: p.id, name: p.name, state, cooldowns: cds, requestsToday: this.usage[p.id]?.day === new Date().toISOString().slice(0, 10) ? this.usage[p.id].requests : 0 };
+      const paid = !!PRESETS[p.preset]?.paid;
+      if (paid && p.enabled && hasKey && this._overBudget({ kind: 'cloud', preset: p.preset, providerId: p.id })) {
+        state = 'cooling';
+        cds.unshift({ model: '*', reason: 'Daily budget reached', minutesLeft: Math.ceil((new Date(this._today() + 'T00:00:00Z').getTime() + 864e5 - now) / MIN) });
+      }
+      return { id: p.id, name: p.name, state, cooldowns: cds, paid, spentToday: paid ? this.spentToday(p.id) : 0, spentMonth: paid ? this.spentThisMonth(p.id) : 0, dailyBudget: paid ? p.dailyBudget : null, requestsToday: this.usage[p.id]?.day === new Date().toISOString().slice(0, 10) ? this.usage[p.id].requests : 0 };
     });
     const lcd = [...this.cooldowns.entries()].filter(([k, v]) => k.startsWith('local|') && v.until > now)
       .map(([k, v]) => ({ model: k.split('|')[1], reason: v.reason, minutesLeft: Math.ceil((v.until - now) / MIN) }));

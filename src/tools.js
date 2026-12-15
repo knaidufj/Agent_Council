@@ -27,21 +27,33 @@ const SCHEMAS = {
     { query: { type: 'string', description: 'Search query.' } }, ['query']),
   fetch_url: fn('fetch_url', 'Download a web page and return its readable text.',
     { url: { type: 'string', description: 'Full http(s) URL.' } }, ['url']),
+  search_knowledge: fn('search_knowledge', "Search the user's own documents in the knowledge base (price lists, SOPs, reports, etc.).",
+    { query: { type: 'string', description: 'What to look for, in plain words.' } }, ['query']),
+  recall: fn('recall', 'Search long-term memory for facts, preferences and past tasks.',
+    { query: { type: 'string', description: 'What to remember, in plain words.' } }, ['query']),
+  remember: fn('remember', 'Save an important fact or user preference to long-term memory for future tasks. Use sparingly, only for things worth knowing next time.',
+    { text: { type: 'string', description: 'One short, standalone sentence.' },
+      type: { type: 'string', enum: ['fact', 'preference'] } }, ['text']),
   run_code: fn('run_code', 'Run a short program in the workspace folder and return its output. The user must approve it first.',
     { language: { type: 'string', enum: ['python', 'javascript', 'bash'], description: 'Language.' },
       code: { type: 'string', description: 'Source code to run.' } }, ['language', 'code']),
 };
 
+const BRAIN = ['search_knowledge', 'recall'];
 const TOOLSETS = {
   none: [],
-  research: ['web_search', 'fetch_url', 'list_files', 'read_file'],
-  readonly: ['list_files', 'read_file'],
-  files: ['list_files', 'read_file', 'write_file'],
-  all: ['list_files', 'read_file', 'write_file', 'web_search', 'fetch_url', 'run_code'],
+  brain: [...BRAIN],
+  research: ['web_search', 'fetch_url', 'list_files', 'read_file', ...BRAIN],
+  readonly: ['list_files', 'read_file', ...BRAIN],
+  files: ['list_files', 'read_file', 'write_file', ...BRAIN, 'remember'],
+  all: ['list_files', 'read_file', 'write_file', 'web_search', 'fetch_url', 'run_code', ...BRAIN, 'remember'],
 };
 
-function schemasFor(setName, enabled) {
-  return (TOOLSETS[setName] || []).filter((n) => enabled[n] !== false).map((n) => SCHEMAS[n]);
+function schemasFor(setName, enabled, hasBrain = true) {
+  return (TOOLSETS[setName] || [])
+    .filter((n) => enabled[n] !== false)
+    .filter((n) => hasBrain || !['search_knowledge', 'recall', 'remember'].includes(n))
+    .map((n) => SCHEMAS[n]);
 }
 
 // ---------- sandbox ----------
@@ -173,6 +185,24 @@ async function execute(name, args, ctx, agentName) {
       const type = res.headers.get('content-type') || '';
       const body = await res.text();
       return clip(type.includes('html') ? htmlToText(body) : body, 12000);
+    }
+    case 'search_knowledge': {
+      if (!ctx.brain) throw new Error('No brain available.');
+      const hits = await ctx.brain.searchKnowledge(String(args.query || ''), 5);
+      return hits.length ? hits.map((h) => `[${h.doc}, part ${h.part}, match ${h.score}]\n${h.text}`).join('\n\n---\n\n')
+        : 'Nothing in the knowledge base matched. Try other words, or the documents may not cover this.';
+    }
+    case 'recall': {
+      if (!ctx.brain) throw new Error('No brain available.');
+      const hits = await ctx.brain.recall(String(args.query || ''), 8);
+      return hits.length ? hits.map((m) => `- [${m.type}] ${m.text}`).join('\n') : 'No matching memories.';
+    }
+    case 'remember': {
+      if (!ctx.brain) throw new Error('No brain available.');
+      if (settings.memoryEnabled === false) return 'Memory is turned off by the user.';
+      const r = await ctx.brain.addMemory(String(args.text || ''), args.type === 'preference' ? 'preference' : 'fact', agentName);
+      ctx.emit && ctx.emit({ type: 'memory_saved', text: String(args.text || ''), by: agentName });
+      return r.updated ? 'Updated an existing memory.' : 'Saved to long-term memory.';
     }
     case 'run_code': {
       if (!ws) throw new Error('No workspace folder is set.');

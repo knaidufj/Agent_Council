@@ -21,7 +21,7 @@ function parseArgs(a) {
 async function runAgent({ name, role, color, model, system, history, toolset = 'none', format, quiet = false, ctx }) {
   const { settings, signal, emit } = ctx;
   const id = `a${++counter}`;
-  const toolSchemas = tools.schemasFor(toolset, settings.enabledTools || {});
+  const toolSchemas = tools.schemasFor(toolset, settings.enabledTools || {}, !!ctx.brain);
   const messages = [{ role: 'system', content: system }, ...history];
   const maxSteps = settings.maxToolSteps || 8;
 

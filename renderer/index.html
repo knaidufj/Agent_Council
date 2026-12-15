@@ -21,6 +21,16 @@
     </section>
 
     <section>
+      <h3>Brain</h3>
+      <label>Search model <small>(for memory &amp; documents)</small>
+        <select id="embedModel"></select></label>
+      <label class="check"><input type="checkbox" id="memoryEnabled" /> Use long-term memory</label>
+      <label class="check"><input type="checkbox" id="memoryAutoSave" /> Save new memories after each task</label>
+      <label class="check"><input type="checkbox" id="lessonsEnabled" /> Use lessons from feedback</label>
+      <div id="brainMini" class="status"></div>
+    </section>
+
+    <section>
       <h3>Workspace</h3>
       <div id="workspacePath" class="path">Not set</div>
       <div class="row">
@@ -60,16 +70,20 @@
   <main>
     <header>
       <div class="modes" id="modes">
-        <button data-mode="team" class="active" title="A planner splits the job, specialists do the steps, a reviewer checks">Team</button>
+        <button data-mode="auto" class="active" title="The Coordinator reads your task and picks the best way to handle it">Auto</button>
+        <button data-mode="direct" title="One assistant answers. Fastest">Direct</button>
+        <button data-mode="team" title="A planner splits the job, specialists do the steps, a reviewer checks">Team</button>
         <button data-mode="debate" title="Agents argue different sides, then a judge decides">Debate</button>
         <button data-mode="review" title="A maker drafts, a critic pushes back until it's right">Review loop</button>
       </div>
       <div class="row">
+        <button id="toggleBrain" class="ghost">🧠 Brain</button>
         <button id="saveTranscript" class="ghost">Save transcript</button>
         <button id="newSession" class="ghost">New session</button>
       </div>
     </header>
 
+    <div id="chatView">
     <div id="feed">
       <div class="empty" id="emptyState">
         <h1>Give the council a task.</h1>
@@ -85,6 +99,60 @@
         <button id="run" class="primary">Run ⏎</button>
       </div>
     </footer>
+    </div>
+
+    <div id="brainView" hidden>
+      <div class="brain-head">
+        <div class="tabs" id="brainTabs">
+          <button data-tab="memories" class="active">Memories</button>
+          <button data-tab="knowledge">Knowledge base</button>
+          <button data-tab="lessons">Lessons</button>
+        </div>
+        <div class="row">
+          <span id="brainStatus" class="muted"></span>
+          <button id="brainFolder" class="ghost">Open brain folder</button>
+        </div>
+      </div>
+
+      <div class="brain-tab" data-panel="memories">
+        <p class="muted">Facts and preferences the agents remember between sessions. They're added automatically after each task, by agents with the <code>remember</code> tool, or by you.</p>
+        <div class="row add">
+          <select id="memType"><option value="fact">Fact</option><option value="preference">Preference</option></select>
+          <input id="memText" type="text" placeholder="e.g. Our main fries supplier is in Christchurch; prices quoted FOB in NZD" />
+          <button id="memAdd" class="primary">Add</button>
+        </div>
+        <input id="memFilter" type="text" placeholder="Filter memories…" />
+        <div class="row chips" id="memTypes">
+          <button data-t="" class="chip active">All</button><button data-t="fact" class="chip">Facts</button>
+          <button data-t="preference" class="chip">Preferences</button><button data-t="task" class="chip">Past tasks</button>
+        </div>
+        <div id="memList" class="list"></div>
+      </div>
+
+      <div class="brain-tab" data-panel="knowledge" hidden>
+        <p class="muted">Documents the agents can search: PDFs, Word, Excel, CSV, text, HTML. Copies of the text are kept inside the brain; your original files aren't changed.</p>
+        <div class="row add">
+          <button id="kbAdd" class="primary">+ Add documents</button>
+          <button id="kbReindex" class="ghost">Re-index everything</button>
+          <span id="kbProgress" class="muted"></span>
+        </div>
+        <div class="row add">
+          <input id="kbQuery" type="text" placeholder="Test a search, e.g. 'lamb freight cost to Lautoka'" />
+          <button id="kbSearch" class="ghost">Search</button>
+        </div>
+        <div id="kbResults" class="list"></div>
+        <div id="kbList" class="list"></div>
+      </div>
+
+      <div class="brain-tab" data-panel="lessons" hidden>
+        <p class="muted">Rules the agents follow on similar tasks. Made by the Coach when you rate an answer 👍 or 👎, or added by you.</p>
+        <div class="row add">
+          <input id="lessonText" type="text" placeholder="e.g. Always show landed cost per kg in FJD, including duty and VAT" />
+          <button id="lessonAdd" class="primary">Add</button>
+        </div>
+        <div id="lessonList" class="list"></div>
+      </div>
+    </div>
   </main>
 
   <div id="approval" class="modal hidden">

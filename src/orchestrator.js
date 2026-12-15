@@ -2,11 +2,13 @@
 //   team    – a Planner splits the job, specialists do each step, a Reviewer checks, the Planner writes the answer
 //   debate  – debaters argue from different angles over several rounds, a Judge decides
 //   review  – a Maker drafts, a Critic finds problems, the Maker fixes them, until the Critic approves
+//   direct  – one Assistant answers (for simple questions)
+//   auto    – the Coordinator reads the task and picks one of the above
 
 const { runAgent } = require('./agent');
 
 const COLORS = {
-  planner: '#7c9cff', researcher: '#3fc1a5', coder: '#f2a541', writer: '#e86fa8', analyst: '#b48cf2',
+  coordinator: '#ffffff', assistant: '#7c9cff', planner: '#7c9cff', researcher: '#3fc1a5', coder: '#f2a541', writer: '#e86fa8', analyst: '#b48cf2',
   reviewer: '#ef6b5b', judge: '#f5d547', maker: '#3fc1a5', critic: '#ef6b5b',
   debaters: ['#5fb0f5', '#f2845c', '#8fd16a', '#c58cf2'],
 };
@@ -30,7 +32,9 @@ const BASE = (ctx) =>
   `You are part of a team of AI agents running locally on the user's PC. ` +
   `Today is ${new Date().toDateString()}. ` +
   (ctx.settings.workspace ? `A workspace folder is available for files; use relative paths. ` : `No workspace folder is set, so file tools will fail. `) +
-  `Be accurate and concise. If you are unsure, say so instead of guessing.`;
+  `Be accurate and concise. If you are unsure, say so instead of guessing.` +
+  (ctx.brain ? ` You have a long-term memory (recall / remember tools) and the user's knowledge base (search_knowledge tool); check them when the task involves the user's own business, people, documents or past work.` : '') +
+  (ctx.brainContext ? `\n\n${ctx.brainContext}` : '');
 
 // ------------------------------------------------------------------ TEAM
 async function team(task, ctx, previous) {
@@ -179,10 +183,67 @@ async function reviewLoop(task, ctx, previous) {
   return draft;
 }
 
+// ------------------------------------------------------------------ DIRECT
+async function direct(task, ctx, previous) {
+  return await runAgent({
+    name: 'Assistant', role: 'assistant', color: COLORS.assistant, model: ctx.settings.leadModel, toolset: 'all', ctx,
+    system: `${BASE(ctx)}\nYou are the Assistant. Answer the user's request directly and completely, using tools only when they help.`,
+    history: [{ role: 'user', content: task + memoryBlock(previous) }],
+  });
+}
+
+// ------------------------------------------------------------------ AUTO (the Coordinator)
+async function auto(task, ctx, previous) {
+  const { settings, emit } = ctx;
+  const schema = {
+    type: 'object',
+    properties: {
+      mode: { type: 'string', enum: ['direct', 'team', 'debate', 'review'] },
+      reason: { type: 'string' },
+      debaters: { type: 'integer', minimum: 2, maximum: 4 },
+      rounds: { type: 'integer', minimum: 1, maximum: 3 },
+    },
+    required: ['mode', 'reason'],
+  };
+  const text = await runAgent({
+    name: 'Coordinator', role: 'coordinator', color: COLORS.coordinator, model: settings.leadModel, quiet: true, format: schema, ctx,
+    system: `${BASE(ctx)}\nYou are the Coordinator, the brain that decides how the team should handle a request. Choose ONE mode:\n` +
+      `- direct: a simple question, quick fact, short piece of writing, or a follow-up. One assistant answers. (Fastest; choose this whenever it is enough.)\n` +
+      `- team: a multi-part job needing different skills, e.g. research + calculations + a saved report.\n` +
+      `- debate: a decision, judgement or open question where different viewpoints help ("should we…", "which is better…").\n` +
+      `- review: one piece of work that must be right, e.g. code, a formal letter, a contract clause, a calculation.\n` +
+      `For debate you may set debaters (2-4) and rounds (1-3). Give a one-sentence reason. Reply with JSON only.`,
+    history: [{ role: 'user', content: task + memoryBlock(previous) }],
+  });
+  let pick;
+  try { pick = JSON.parse(text); } catch { pick = null; }
+  if (!pick || !MODES[pick.mode] || pick.mode === 'auto') pick = { mode: 'team', reason: 'Could not read the Coordinator\'s choice, so using Team.' };
+  if (pick.mode === 'debate') {
+    if (pick.debaters) ctx.settings.debaters = pick.debaters;
+    if (pick.rounds) ctx.settings.debateRounds = pick.rounds;
+  }
+  emit({ type: 'route', mode: pick.mode, reason: pick.reason || '' });
+  ctx.chosenMode = pick.mode;
+  return await MODES[pick.mode](task, ctx, previous);
+}
+
+const MODES = { direct, team, debate, review: reviewLoop, auto };
+
 async function run(mode, task, ctx, previous = []) {
   if (!ctx.settings.leadModel) throw new Error('Pick a model in Settings first.');
-  const fn = { team, debate, review: reviewLoop }[mode];
+  const fn = MODES[mode];
   if (!fn) throw new Error(`Unknown mode ${mode}`);
+  ctx.chosenMode = mode;
+  if (ctx.brain) {
+    try {
+      const c = await ctx.brain.buildContext(task);
+      ctx.brainContext = c.text;
+      const n = c.summary.memories.length + c.summary.lessons.length + c.summary.passages.length;
+      if (n) ctx.emit({ type: 'brain_context', ...c.summary });
+    } catch (e) {
+      ctx.emit({ type: 'notice', text: `Brain unavailable for this task: ${e.message}` });
+    }
+  }
   return await fn(task, ctx, previous);
 }
 

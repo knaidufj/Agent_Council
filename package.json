@@ -11,5 +11,10 @@
   "license": "MIT",
   "devDependencies": {
     "electron": "^33.0.0"
+  },
+  "dependencies": {
+    "mammoth": "^1.13.1",
+    "pdf-parse": "^2.4.5",
+    "xlsx": "^0.18.5"
   }
 }

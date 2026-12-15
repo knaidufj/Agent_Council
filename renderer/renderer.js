@@ -1,7 +1,7 @@
 /* global api */
 const $ = (id) => document.getElementById(id);
 const feed = $('feed');
-let mode = 'team';
+let mode = 'auto';
 let running = false;
 const agents = {};      // id -> { el, bodyEl, thinkEl, text, thinking, name }
 const toolEls = {};     // callId -> details element
@@ -50,7 +50,7 @@ function md(src) {
 // ---------------- settings ----------------
 const numFields = ['numCtx', 'temperature', 'maxSteps', 'maxToolSteps', 'debaters', 'debateRounds', 'reviewRounds', 'codeTimeoutSec'];
 const textFields = ['ollamaUrl', 'searxngUrl'];
-const boolFields = ['autoApproveCode', 'teamReview', 'debateWebSearch', 'think'];
+const boolFields = ['autoApproveCode', 'teamReview', 'debateWebSearch', 'think', 'memoryEnabled', 'memoryAutoSave', 'lessonsEnabled'];
 let settings = {};
 
 async function loadSettings() {
@@ -92,8 +92,22 @@ async function refreshModels() {
   else { st.textContent = `Ollama connected · ${r.models.length} model(s)`; st.className = 'status ok'; }
   fill($('leadModel'), settings.leadModel, false);
   fill($('workerModel'), settings.workerModel, true);
+  const em = $('embedModel'); em.innerHTML = '';
+  em.add(new Option('Off (keyword search only)', ''));
+  const models = r.models || [];
+  if (settings.embedModel && !models.includes(settings.embedModel) && !models.includes(settings.embedModel + ':latest')) {
+    em.add(new Option(`${settings.embedModel} (not installed)`, settings.embedModel));
+  }
+  models.forEach((m) => em.add(new Option(m, m)));
+  em.value = models.includes(settings.embedModel + ':latest') ? settings.embedModel + ':latest' : (settings.embedModel || '');
+  updateBrainMini();
   if ($('leadModel').value !== settings.leadModel) save({ leadModel: $('leadModel').value });
 }
+$('embedModel').addEventListener('change', async (e) => {
+  await save({ embedModel: e.target.value });
+  updateBrainMini();
+  if (e.target.value && confirm('Re-index memories and documents with the new search model now? (Recommended.)')) reindex();
+});
 $('leadModel').addEventListener('change', (e) => save({ leadModel: e.target.value }));
 $('workerModel').addEventListener('change', (e) => save({ workerModel: e.target.value }));
 $('refreshModels').addEventListener('click', refreshModels);
@@ -128,7 +142,8 @@ async function start() {
   if (!task || running) return;
   if (!settings.leadModel) { alert('Pick a lead model first (left panel).'); return; }
   add(div('user-msg')).textContent = task;
-  add(div('mode-tag', { team: 'Team', debate: 'Debate', review: 'Review loop' }[mode]));
+  add(div('mode-tag', { auto: 'Auto', direct: 'Direct', team: 'Team', debate: 'Debate', review: 'Review loop' }[mode]));
+  showView('chat');
   transcript.push(`## You (${mode})\n\n${task}\n`);
   $('task').value = '';
   setRunning(true);
@@ -167,7 +182,41 @@ function queueRender(id) {
 
 api.onEvent((ev) => {
   if (ev.type === 'final' || ev.type === 'error') $('approval').classList.add('hidden');
+  if (ev.type !== 'notice') document.querySelectorAll('.transient').forEach((n) => n.remove());
   switch (ev.type) {
+    case 'brain_context': {
+      const d = add(document.createElement('details')); d.className = 'brainnote';
+      const n = (a) => a.length;
+      const bits = [n(ev.memories) && `${n(ev.memories)} memor${n(ev.memories) === 1 ? 'y' : 'ies'}`,
+        n(ev.lessons) && `${n(ev.lessons)} lesson${n(ev.lessons) === 1 ? '' : 's'}`,
+        n(ev.passages) && `${n(ev.passages)} document passage${n(ev.passages) === 1 ? '' : 's'}`].filter(Boolean);
+      d.innerHTML = '<summary></summary><ul></ul>';
+      d.querySelector('summary').textContent = `🧠 Brain recalled ${bits.join(', ')}`;
+      const ul = d.querySelector('ul');
+      [...ev.memories.map((t) => `Memory: ${t}`), ...ev.lessons.map((t) => `Lesson: ${t}`), ...ev.passages.map((t) => `Document: ${t}`)]
+        .forEach((t) => { const li = document.createElement('li'); li.textContent = t; ul.appendChild(li); });
+      break;
+    }
+    case 'route': {
+      const el = add(div('route'));
+      el.innerHTML = 'Coordinator chose <b></b>: <span></span>';
+      el.querySelector('b').textContent = { direct: 'Direct answer', team: 'Team', debate: 'Debate', review: 'Review loop' }[ev.mode] || ev.mode;
+      el.querySelector('span').textContent = ev.reason;
+      transcript.push(`_Coordinator chose ${ev.mode}: ${ev.reason}_\n`);
+      break;
+    }
+    case 'memory_saved': add(div('brainnote')).textContent = `🧠 ${ev.by} saved to memory: ${ev.text}`; break;
+    case 'memories_saved': {
+      if (ev.items && ev.items.length) {
+        const d = add(document.createElement('details')); d.className = 'brainnote';
+        d.innerHTML = '<summary></summary><ul></ul>';
+        d.querySelector('summary').textContent = `🧠 Remembered ${ev.items.length} new thing${ev.items.length === 1 ? '' : 's'} from this task`;
+        ev.items.forEach((t) => { const li = document.createElement('li'); li.textContent = t; d.querySelector('ul').appendChild(li); });
+      }
+      updateBrainMini();
+      break;
+    }
+    case 'notice': { const n = add(div('brainnote' + (ev.transient ? ' transient' : ''))); n.textContent = ev.text; break; }
     case 'agent_start': {
       const el = add(div('agent'));
       el.style.setProperty('--c', ev.color);
@@ -175,7 +224,7 @@ api.onEvent((ev) => {
         <div class="thinking" hidden></div><div class="body md"></div>`;
       el.querySelector('.name').textContent = ev.name;
       el.querySelector('.model').textContent = ev.model;
-      if (ev.quiet) { el.querySelector('.body').hidden = true; el.querySelector('.model').textContent += ' · making a plan…'; }
+      if (ev.quiet) { el.querySelector('.body').hidden = true; el.querySelector('.model').textContent += ev.name === 'Coordinator' ? ' · deciding how to handle this…' : ' · making a plan…'; }
       agents[ev.id] = { el, name: ev.name, bodyEl: el.querySelector('.body'), thinkEl: el.querySelector('.thinking'), text: '', thinking: '' };
       break;
     }
@@ -219,6 +268,7 @@ api.onEvent((ev) => {
       const el = add(div('final'));
       el.innerHTML = '<div class="label">Final answer</div><div class="md"></div>';
       el.querySelector('.md').innerHTML = md(ev.text);
+      el.appendChild(feedbackBar(ev.runId));
       transcript.push(`## Final answer\n\n${ev.text}\n`);
       break;
     }
@@ -232,5 +282,155 @@ api.onEvent((ev) => {
     }
   }
 });
+
+// ---------------- feedback ----------------
+function feedbackBar(runId) {
+  const bar = div('feedback');
+  bar.innerHTML = `<button class="thumb good" title="Good answer">👍</button><button class="thumb bad" title="Bad answer">👎</button>
+    <input type="text" placeholder="What should the agents do differently? (optional, but teaches them most)" />
+    <button class="ghost send">Teach</button><div class="fbmsg"></div>`;
+  let rating = 0;
+  const good = bar.querySelector('.good'), bad = bar.querySelector('.bad'), msg = bar.querySelector('.fbmsg');
+  const pick = (r) => { rating = r; good.classList.toggle('on', r > 0); bad.classList.toggle('on', r < 0); };
+  good.onclick = () => { pick(1); if (!bar.querySelector('input').value.trim()) send(); };
+  bad.onclick = () => { pick(-1); msg.textContent = 'Tell the agents what was wrong, then click Teach.'; bar.querySelector('input').focus(); };
+  const send = async () => {
+    const comment = bar.querySelector('input').value.trim();
+    if (!rating) pick(comment ? -1 : 1);
+    bar.querySelectorAll('button, input').forEach((x) => (x.disabled = true));
+    msg.textContent = comment || rating < 0 ? 'The Coach is turning this into lessons…' : 'Thanks, noted.';
+    const r = await api.brain.feedback(runId, rating, comment);
+    if (!r.ok) { msg.textContent = r.error; return; }
+    msg.textContent = r.lessons.length ? `Learned: ${r.lessons.join(' • ')}` : 'Thanks, noted.';
+    updateBrainMini();
+  };
+  bar.querySelector('.send').onclick = send;
+  bar.querySelector('input').addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+  return bar;
+}
+
+// ---------------- brain view ----------------
+const fmtDate = (t) => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+let memTypeFilter = '';
+let brainTab = 'memories';
+
+function showView(v) {
+  const brain = v === 'brain';
+  $('brainView').hidden = !brain; $('chatView').hidden = brain;
+  $('toggleBrain').textContent = brain ? '💬 Chat' : '🧠 Brain';
+  if (brain) refreshBrain();
+}
+$('toggleBrain').addEventListener('click', () => showView($('brainView').hidden ? 'brain' : 'chat'));
+document.querySelectorAll('#brainTabs button').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('#brainTabs button').forEach((x) => x.classList.toggle('active', x === b));
+  brainTab = b.dataset.tab;
+  document.querySelectorAll('.brain-tab').forEach((p) => (p.hidden = p.dataset.panel !== brainTab));
+  refreshBrain();
+}));
+$('brainFolder').addEventListener('click', () => api.brain.openFolder());
+
+async function updateBrainMini() {
+  const st = await api.brain.status();
+  const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const line = `${pl(st.memories, 'memory', 'memories')} · ${pl(st.docs, 'document', 'documents')} · ${pl(st.lessons, 'lesson', 'lessons')}`;
+  $('brainMini').textContent = st.embedError ? `${line}\n⚠ Search model problem, using keyword search. Run: ollama pull ${st.embedModel}` : line;
+  $('brainMini').className = 'status' + (st.embedError ? ' bad' : '');
+  $('brainMini').style.whiteSpace = 'pre-wrap';
+  $('brainStatus').textContent = st.embedModel ? `Search model: ${st.embedModel}${st.embedError ? ' (not working, keyword search in use)' : ''}` : 'Keyword search only';
+  return st;
+}
+
+function editable(item, text, onSave, onDelete, badge, meta) {
+  const row = div('item');
+  if (badge) { const b = div(`badge ${badge}`); b.textContent = badge === 'task' ? 'past task' : badge; row.appendChild(b); }
+  const body = div('txt'); body.textContent = text;
+  if (meta) { const m = div('meta'); m.textContent = meta; body.appendChild(m); }
+  const acts = div('acts');
+  acts.innerHTML = (onSave ? '<button class="ghost e">Edit</button>' : '') + '<button class="ghost d">Delete</button>';
+  row.append(body, acts);
+  if (onSave) acts.querySelector('.e').onclick = () => {
+    const ta = document.createElement('textarea'); ta.value = text; ta.rows = 3;
+    body.replaceWith(ta); ta.focus();
+    acts.innerHTML = '<button class="primary s">Save</button><button class="ghost c">Cancel</button>';
+    acts.querySelector('.s').onclick = async () => { await onSave(ta.value); refreshBrain(); };
+    acts.querySelector('.c').onclick = () => refreshBrain();
+  };
+  acts.querySelector('.d').onclick = async () => { if (confirm('Delete this?')) { await onDelete(); refreshBrain(); } };
+  return row;
+}
+
+async function refreshBrain() {
+  await updateBrainMini();
+  if (brainTab === 'memories') {
+    const all = await api.brain.memories();
+    const q = $('memFilter').value.toLowerCase();
+    const list = all.filter((m) => (!memTypeFilter || m.type === memTypeFilter) && (!q || m.text.toLowerCase().includes(q)));
+    $('memList').innerHTML = list.length ? '' : '<p class="muted">No memories yet. Run a task, or add one above.</p>';
+    list.forEach((m) => $('memList').appendChild(editable(m, m.text, (t) => api.brain.editMemory(m.id, t), () => api.brain.deleteMemory(m.id),
+      m.type, `${m.source === 'you' ? 'Added by you' : m.source === 'auto' ? 'Saved by Memory Keeper' : `Saved by ${m.source}`} · ${fmtDate(m.updated)}`)));
+  } else if (brainTab === 'lessons') {
+    const all = await api.brain.lessons();
+    $('lessonList').innerHTML = all.length ? '' : '<p class="muted">No lessons yet. Rate an answer with 👍 or 👎 to teach the agents.</p>';
+    all.forEach((l) => $('lessonList').appendChild(editable(l, l.text, (t) => api.brain.editLesson(l.id, t), () => api.brain.deleteLesson(l.id),
+      null, `${l.source === 'feedback' ? 'From your feedback' : 'Added by you'} · ${fmtDate(l.created)}`)));
+  } else {
+    const docs = await api.brain.docs();
+    $('kbList').innerHTML = docs.length ? '<h3>Documents</h3>' : '<p class="muted">No documents yet.</p>';
+    docs.forEach((d) => $('kbList').appendChild(editable(d, `📄 ${d.name}`, null, () => api.brain.removeDoc(d.id), null,
+      `${d.chunks} parts · ${(d.chars / 1000).toFixed(1)}k characters · added ${fmtDate(d.addedAt)} · ${d.path}`)));
+  }
+}
+
+$('memFilter').addEventListener('input', refreshBrain);
+document.querySelectorAll('#memTypes .chip').forEach((c) => c.addEventListener('click', () => {
+  document.querySelectorAll('#memTypes .chip').forEach((x) => x.classList.toggle('active', x === c));
+  memTypeFilter = c.dataset.t; refreshBrain();
+}));
+$('memAdd').addEventListener('click', async () => {
+  const t = $('memText').value.trim(); if (!t) return;
+  await api.brain.addMemory(t, $('memType').value); $('memText').value = ''; refreshBrain();
+});
+$('memText').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('memAdd').click(); });
+$('lessonAdd').addEventListener('click', async () => {
+  const t = $('lessonText').value.trim(); if (!t) return;
+  await api.brain.addLesson(t); $('lessonText').value = ''; refreshBrain();
+});
+$('lessonText').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('lessonAdd').click(); });
+
+$('kbAdd').addEventListener('click', async () => {
+  $('kbAdd').disabled = true;
+  const r = await api.brain.addDocs();
+  $('kbAdd').disabled = false;
+  const st = await updateBrainMini();
+  const notes = [];
+  if (r.added.length) notes.push(`Added ${r.added.length} document(s)${r.added.some((d) => !d.embedded) && st.embedModel ? ' (keyword search only: search model not available)' : ''}.`);
+  if (r.errors.length) notes.push(`Problems: ${r.errors.join('; ')}`);
+  $('kbProgress').textContent = notes.join(' ');
+  refreshBrain();
+});
+async function reindex() {
+  $('kbReindex').disabled = true;
+  await api.brain.reindex();
+  $('kbReindex').disabled = false;
+  $('kbProgress').textContent = 'Re-indexed.';
+  refreshBrain();
+}
+$('kbReindex').addEventListener('click', reindex);
+api.brain.onProgress((p) => {
+  $('kbProgress').textContent = p.stage === 'reading' ? `Reading ${p.name}…`
+    : p.stage === 'indexing' ? `Indexing ${p.name}: ${p.done}/${p.total} parts…` : `Finished ${p.name}.`;
+});
+$('kbSearch').addEventListener('click', async () => {
+  const q = $('kbQuery').value.trim(); if (!q) return;
+  const hits = await api.brain.search(q);
+  $('kbResults').innerHTML = hits.length ? '<h3>Search results</h3>' : '<p class="muted">No matches.</p>';
+  hits.forEach((h) => {
+    const r = div('item hit'); const t = div('txt');
+    const head = document.createElement('b'); head.textContent = `${h.doc} · part ${h.part} · match ${h.score}`;
+    t.append(head, document.createTextNode('\n' + h.text.slice(0, 600) + (h.text.length > 600 ? '…' : '')));
+    r.appendChild(t); $('kbResults').appendChild(r);
+  });
+});
+$('kbQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('kbSearch').click(); });
 
 loadSettings();

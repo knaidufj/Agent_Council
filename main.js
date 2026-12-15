@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const ollama = require('./src/ollama');
 const orchestrator = require('./src/orchestrator');
+const { Brain } = require('./src/brain');
 
 const DEFAULTS = {
   ollamaUrl: 'http://127.0.0.1:11434',
@@ -24,6 +25,12 @@ const DEFAULTS = {
   reviewRounds: 3,
   autoApproveCode: false,
   codeTimeoutSec: 30,
+  embedModel: 'nomic-embed-text',
+  memoryEnabled: true,
+  memoryAutoSave: true,
+  lessonsEnabled: true,
+  logTasks: true,
+  memoryTopK: 8,
   enabledTools: { list_files: true, read_file: true, write_file: true, web_search: true, fetch_url: true, run_code: true },
 };
 
@@ -32,6 +39,8 @@ let settings;
 let current = null; // { controller }
 const pendingApprovals = new Map();
 let history = []; // [{ task, answer }] for follow-up questions
+let brain;
+const runs = new Map(); // runId -> { task, answer, mode } for feedback
 
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
 
@@ -68,6 +77,8 @@ function createWindow() {
 
 app.whenReady().then(() => {
   settings = loadSettings();
+  brain = new Brain(path.join(app.getPath('userData'), 'brain'), () => settings,
+    (p) => { if (win && !win.isDestroyed()) win.webContents.send('brain:progress', p); });
   createWindow();
 });
 app.on('window-all-closed', () => app.quit());
@@ -119,7 +130,9 @@ ipcMain.handle('task:run', async (_e, { mode, task }) => {
   current = { controller };
   const emit = (ev) => { if (win && !win.isDestroyed()) win.webContents.send('agent:event', ev); };
 
+  const runId = `run_${Date.now()}`;
   const ctx = {
+    brain,
     settings: { ...settings },
     signal: controller.signal,
     emit,
@@ -134,7 +147,16 @@ ipcMain.handle('task:run', async (_e, { mode, task }) => {
   try {
     const answer = await orchestrator.run(mode, task, ctx, history);
     history.push({ task, answer });
-    emit({ type: 'final', text: answer });
+    runs.set(runId, { task, answer, mode: ctx.chosenMode || mode });
+    emit({ type: 'final', text: answer, runId, mode: ctx.chosenMode || mode });
+    // Memory Keeper runs after you already have the answer.
+    try {
+      emit({ type: 'notice', text: 'Brain is saving what it learned…', transient: true });
+      const saved = await brain.rememberFromTask(task, answer);
+      emit({ type: 'memories_saved', items: saved });
+    } catch (e) {
+      emit({ type: 'notice', text: `Couldn't update memory: ${e.message}` });
+    }
     return { ok: true };
   } catch (e) {
     const msg = controller.signal.aborted ? 'Stopped.' : e.message;
@@ -143,4 +165,43 @@ ipcMain.handle('task:run', async (_e, { mode, task }) => {
   } finally {
     current = null;
   }
+});
+
+// ---------------- Brain ----------------
+ipcMain.handle('brain:status', () => brain.status());
+ipcMain.handle('brain:memories', () => brain.listMemories());
+ipcMain.handle('brain:addMemory', (_e, { text, type }) => brain.addMemory(text, type || 'fact', 'you'));
+ipcMain.handle('brain:editMemory', (_e, { id, text, type }) => brain.editMemory(id, { text, type }));
+ipcMain.handle('brain:deleteMemory', (_e, id) => brain.deleteMemory(id));
+ipcMain.handle('brain:lessons', () => brain.listLessons());
+ipcMain.handle('brain:addLesson', (_e, text) => brain.addLesson(text, 'you'));
+ipcMain.handle('brain:editLesson', (_e, { id, text }) => brain.editLesson(id, text));
+ipcMain.handle('brain:deleteLesson', (_e, id) => brain.deleteLesson(id));
+ipcMain.handle('brain:docs', () => brain.listDocs());
+ipcMain.handle('brain:removeDoc', (_e, id) => brain.removeDocument(id));
+ipcMain.handle('brain:reindex', async () => { await brain.reindex(); return brain.status(); });
+ipcMain.handle('brain:search', (_e, q) => brain.searchKnowledge(q, 8));
+ipcMain.handle('brain:openFolder', () => shell.openPath(brain.dir));
+
+ipcMain.handle('brain:addDocs', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Add documents to the knowledge base',
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'Documents', extensions: brain.status().supported.map((e) => e.slice(1)) }, { name: 'All files', extensions: ['*'] }],
+  });
+  if (r.canceled) return { added: [], errors: [] };
+  const added = []; const errors = [];
+  for (const f of r.filePaths) {
+    try { added.push(await brain.addDocument(f)); } catch (e) { errors.push(`${path.basename(f)}: ${e.message}`); }
+  }
+  return { added, errors };
+});
+
+ipcMain.handle('brain:feedback', async (_e, { runId, rating, comment }) => {
+  const run = runs.get(runId);
+  if (!run) return { ok: false, error: 'That answer is from an earlier app session, so it can\'t be rated now.' };
+  try {
+    const lessons = await brain.learnFromFeedback({ ...run, rating, comment });
+    return { ok: true, lessons };
+  } catch (e) { return { ok: false, error: e.message }; }
 });

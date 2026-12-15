@@ -1,11 +1,14 @@
 // Electron main process: owns the window, settings, and runs the agents.
 
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const ollama = require('./src/ollama');
 const orchestrator = require('./src/orchestrator');
 const { Brain } = require('./src/brain');
+const { Router } = require('./src/providers/router');
+const { PRESETS } = require('./src/providers/presets');
+const openaiApi = require('./src/providers/openai');
 
 const DEFAULTS = {
   ollamaUrl: 'http://127.0.0.1:11434',
@@ -31,6 +34,12 @@ const DEFAULTS = {
   lessonsEnabled: true,
   logTasks: true,
   memoryTopK: 8,
+  // Cloud GPU services, tried in this order before this PC. Add a free key to switch one on.
+  providers: ['nvidia', 'gemini', 'groq', 'openrouter', 'cerebras'].map((id) => ({
+    id, preset: id, name: PRESETS[id].name, baseUrl: PRESETS[id].baseUrl, enabled: true,
+    fastModel: '', powerModel: '', fastPower: null, powerPower: null,
+  })),
+  keys: {}, // encrypted API keys
   enabledTools: { list_files: true, read_file: true, write_file: true, web_search: true, fetch_url: true, run_code: true },
 };
 
@@ -40,6 +49,8 @@ let current = null; // { controller }
 const pendingApprovals = new Map();
 let history = []; // [{ task, answer }] for follow-up questions
 let brain;
+let router;
+const keyCache = {}; // decrypted API keys, kept in memory only
 const runs = new Map(); // runId -> { task, answer, mode } for feedback
 
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
@@ -47,7 +58,7 @@ const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
 function loadSettings() {
   try {
     const saved = JSON.parse(fs.readFileSync(settingsPath(), 'utf8'));
-    return { ...DEFAULTS, ...saved, enabledTools: { ...DEFAULTS.enabledTools, ...(saved.enabledTools || {}) } };
+    return { ...DEFAULTS, ...saved, enabledTools: { ...DEFAULTS.enabledTools, ...(saved.enabledTools || {}) }, providers: saved.providers || DEFAULTS.providers, keys: saved.keys || {} };
   } catch {
     return { ...DEFAULTS };
   }
@@ -77,18 +88,76 @@ function createWindow() {
 
 app.whenReady().then(() => {
   settings = loadSettings();
+  router = new Router(() => settings, getKey);
   brain = new Brain(path.join(app.getPath('userData'), 'brain'), () => settings,
     (p) => { if (win && !win.isDestroyed()) win.webContents.send('brain:progress', p); });
+  brain.router = router;
   createWindow();
 });
+
+// ---------------- API keys (encrypted with the operating system's keychain when available) ----------------
+function getKey(id) {
+  if (id in keyCache) return keyCache[id];
+  const stored = settings.keys?.[id];
+  let k = '';
+  if (stored) {
+    try {
+      k = stored.startsWith('plain:') ? stored.slice(6) : safeStorage.decryptString(Buffer.from(stored, 'base64'));
+    } catch { k = ''; }
+  }
+  keyCache[id] = k;
+  return k;
+}
+function setKey(id, key) {
+  key = String(key || '').trim();
+  settings.keys = settings.keys || {};
+  if (!key) delete settings.keys[id];
+  else settings.keys[id] = safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(key).toString('base64') : `plain:${key}`;
+  keyCache[id] = key;
+  saveSettings(settings);
+}
+// The window never sees keys, only whether one is saved.
+const publicSettings = () => {
+  const { keys, ...rest } = settings;
+  return { ...rest, providers: (settings.providers || []).map((p) => ({ ...p, hasKey: !!getKey(p.id) })), presets: Object.fromEntries(Object.entries(PRESETS).map(([k, v]) => [k, { name: v.name, baseUrl: v.baseUrl, keyUrl: v.keyUrl, note: v.note }])) };
+};
 app.on('window-all-closed', () => app.quit());
 
 // ---------------- IPC ----------------
-ipcMain.handle('settings:get', () => settings);
+ipcMain.handle('settings:get', () => publicSettings());
 ipcMain.handle('settings:set', (_e, s) => {
-  settings = { ...settings, ...s, enabledTools: { ...settings.enabledTools, ...(s.enabledTools || {}) } };
+  const { keys, presets, ...safe } = s; // keys only change through providers:setKey
+  if (safe.providers) safe.providers = safe.providers.map(({ hasKey, ...p }) => p);
+  settings = { ...settings, ...safe, enabledTools: { ...settings.enabledTools, ...(safe.enabledTools || {}) } };
   saveSettings(settings);
-  return settings;
+  return publicSettings();
+});
+
+// ---------------- Cloud providers ----------------
+ipcMain.handle('providers:setKey', (_e, { id, key }) => { setKey(id, key); router.resetCooldowns(); return publicSettings(); });
+ipcMain.handle('providers:status', () => router.status());
+ipcMain.handle('providers:resetCooldowns', () => { router.resetCooldowns(); return router.status(); });
+ipcMain.handle('providers:openKeyPage', (_e, url) => { if (/^https:\/\//.test(url)) shell.openExternal(url); });
+ipcMain.handle('providers:models', async (_e, id) => {
+  const p = (settings.providers || []).find((x) => x.id === id);
+  if (!p) return { ok: false, error: 'Unknown provider' };
+  try {
+    let models = await openaiApi.listModels(p.baseUrl, getKey(id));
+    const filter = PRESETS[p.preset]?.modelFilter;
+    if (filter) models = models.filter(filter);
+    return { ok: true, models };
+  } catch (e) { return { ok: false, error: e.status === 401 ? 'Key rejected (401). Check it was copied in full.' : e.message }; }
+});
+ipcMain.handle('providers:test', async (_e, id) => {
+  const p = (settings.providers || []).find((x) => x.id === id);
+  if (!p) return { ok: false, error: 'Unknown provider' };
+  const model = p.fastModel || p.powerModel;
+  if (!model) return { ok: false, error: 'Pick a model first.' };
+  const t0 = Date.now();
+  try {
+    const r = await openaiApi.chat({ baseUrl: p.baseUrl, apiKey: getKey(id), model, messages: [{ role: 'user', content: 'Reply with the single word: ready' }], temperature: 0, firstByteTimeoutMs: 30000 });
+    return { ok: true, reply: (r.content || '').trim().slice(0, 60), ms: Date.now() - t0 };
+  } catch (e) { return { ok: false, error: e.message.slice(0, 300) }; }
 });
 
 ipcMain.handle('models:list', async () => {
@@ -124,7 +193,7 @@ ipcMain.handle('transcript:save', async (_e, markdown) => {
 
 ipcMain.handle('task:stop', () => { if (current) current.controller.abort(); return true; });
 
-ipcMain.handle('task:run', async (_e, { mode, task }) => {
+ipcMain.handle('task:run', async (_e, { mode, task, localOnly }) => {
   if (current) return { ok: false, error: 'A task is already running.' };
   const controller = new AbortController();
   current = { controller };
@@ -133,6 +202,8 @@ ipcMain.handle('task:run', async (_e, { mode, task }) => {
   const runId = `run_${Date.now()}`;
   const ctx = {
     brain,
+    router,
+    localOnly: !!localOnly,
     settings: { ...settings },
     signal: controller.signal,
     emit,
@@ -147,12 +218,12 @@ ipcMain.handle('task:run', async (_e, { mode, task }) => {
   try {
     const answer = await orchestrator.run(mode, task, ctx, history);
     history.push({ task, answer });
-    runs.set(runId, { task, answer, mode: ctx.chosenMode || mode });
+    runs.set(runId, { task, answer, mode: ctx.chosenMode || mode, localOnly: !!localOnly });
     emit({ type: 'final', text: answer, runId, mode: ctx.chosenMode || mode });
     // Memory Keeper runs after you already have the answer.
     try {
       emit({ type: 'notice', text: 'Brain is saving what it learned…', transient: true });
-      const saved = await brain.rememberFromTask(task, answer);
+      const saved = await brain.rememberFromTask(task, answer, { localOnly: !!localOnly });
       emit({ type: 'memories_saved', items: saved });
     } catch (e) {
       emit({ type: 'notice', text: `Couldn't update memory: ${e.message}` });

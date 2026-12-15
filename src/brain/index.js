@@ -6,7 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const ollama = require('../ollama');
+const { extractJSON } = require('../agent');
 const { embed, cosine, keywordScores, tokens } = require('./embed');
 const { extractText, chunk, SUPPORTED } = require('./extract');
 
@@ -265,17 +265,18 @@ class Brain {
   }
 
   // ---------- learning after a task ----------
-  async _askJSON(system, user, schema) {
-    const s = this.getSettings();
-    const r = await ollama.chat({
-      baseUrl: s.ollamaUrl, model: s.leadModel, format: schema, numCtx: s.numCtx, temperature: 0.2,
+  // Background jobs (Memory Keeper, Coach) use the fast tier: cloud first, then this PC.
+  async _askJSON(system, user, schema, { localOnly = false } = {}) {
+    if (!this.router) throw new Error('No AI models available for the brain.');
+    const r = await this.router.chat({
+      need: 'fast', localOnly, format: schema, temperature: 0.2,
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
     });
-    try { return JSON.parse(r.content.replace(/<think>[\s\S]*?<\/think>/g, '')); } catch { return null; }
+    return extractJSON(r.content);
   }
 
   // Memory keeper: pick out facts worth keeping from a finished task.
-  async rememberFromTask(task, answer) {
+  async rememberFromTask(task, answer, { localOnly = false } = {}) {
     const s = this.getSettings();
     if (s.memoryEnabled === false || s.memoryAutoSave === false) return [];
     const known = (await this.recall(`${task}\n${clip(answer, 500)}`, 10)).map((m) => `- ${m.text}`).join('\n') || '(nothing yet)';
@@ -290,6 +291,7 @@ class Brain {
         properties: { memories: { type: 'array', items: { type: 'object', properties: { text: { type: 'string' }, type: { type: 'string', enum: ['fact', 'preference'] } }, required: ['text', 'type'] } } },
         required: ['memories'],
       },
+      { localOnly },
     );
     const saved = [];
     for (const m of (out?.memories || []).slice(0, 5)) {
@@ -303,7 +305,7 @@ class Brain {
   }
 
   // Coach: turn a rating (and optional comment) into reusable lessons.
-  async learnFromFeedback({ task, answer, mode, rating, comment }) {
+  async learnFromFeedback({ task, answer, mode, rating, comment, localOnly = false }) {
     this.feedback.push({ id: uid(), at: Date.now(), task: clip(task, 1000), mode, rating, comment: comment || '' });
     this._save('feedback.json', this.feedback);
     if (rating > 0 && !comment) return [];
@@ -313,6 +315,7 @@ class Brain {
       'Lessons must be specific enough to act on but not tied to this one task. If the user liked it, say what to keep doing.',
       `TASK (${mode} mode):\n${clip(task, 2000)}\n\nANSWER:\n${clip(answer, 3000)}\n\nRATING: ${rating > 0 ? 'good' : 'bad'}\nUSER'S COMMENT: ${comment || '(none)'}`,
       { type: 'object', properties: { lessons: { type: 'array', items: { type: 'string' } } }, required: ['lessons'] },
+      { localOnly },
     );
     const saved = [];
     for (const l of (out?.lessons || []).slice(0, 3)) if (l && l.length > 8) { await this.addLesson(l, 'feedback'); saved.push(l); }

@@ -82,13 +82,15 @@ async function refreshModels() {
   const r = await api.listModels();
   const fill = (sel, value, allowSame) => {
     sel.innerHTML = '';
-    if (allowSame) sel.add(new Option('Same as lead model', ''));
+    if (allowSame) sel.add(new Option('Same as power model', ''));
+    else sel.add(new Option('None (cloud only)', ''));
     (r.models || []).forEach((m) => sel.add(new Option(m, m)));
     sel.value = value || '';
-    if (sel.value !== (value || '')) sel.value = allowSame ? '' : (r.models || [])[0] || '';
+    if (sel.value !== (value || '')) sel.value = '';
+    [...sel.options].forEach((o) => { if (/embed/i.test(o.value)) o.remove(); });
   };
-  if (!r.ok) { st.textContent = r.error; st.className = 'status bad'; fill($('leadModel'), '', false); fill($('workerModel'), '', true); return; }
-  if (!r.models.length) { st.textContent = 'Ollama is running but has no models. Run: ollama pull qwen3:14b'; st.className = 'status bad'; }
+  if (!r.ok) { st.textContent = 'Ollama isn\'t running, so this PC can\'t be the fallback. Start Ollama, then Refresh.'; st.className = 'status bad'; fill($('leadModel'), '', false); fill($('workerModel'), '', true); updateBrainMini(); refreshCompute(); return; }
+  if (!r.models.length) { st.textContent = 'Ollama is running but has no models. Run: ollama pull qwen3:8b'; st.className = 'status bad'; }
   else { st.textContent = `Ollama connected · ${r.models.length} model(s)`; st.className = 'status ok'; }
   fill($('leadModel'), settings.leadModel, false);
   fill($('workerModel'), settings.workerModel, true);
@@ -101,15 +103,15 @@ async function refreshModels() {
   models.forEach((m) => em.add(new Option(m, m)));
   em.value = models.includes(settings.embedModel + ':latest') ? settings.embedModel + ':latest' : (settings.embedModel || '');
   updateBrainMini();
-  if ($('leadModel').value !== settings.leadModel) save({ leadModel: $('leadModel').value });
+  refreshCompute();
 }
 $('embedModel').addEventListener('change', async (e) => {
   await save({ embedModel: e.target.value });
   updateBrainMini();
   if (e.target.value && confirm('Re-index memories and documents with the new search model now? (Recommended.)')) reindex();
 });
-$('leadModel').addEventListener('change', (e) => save({ leadModel: e.target.value }));
-$('workerModel').addEventListener('change', (e) => save({ workerModel: e.target.value }));
+$('leadModel').addEventListener('change', async (e) => { await save({ leadModel: e.target.value }); refreshCompute(); });
+$('workerModel').addEventListener('change', async (e) => { await save({ workerModel: e.target.value }); refreshCompute(); });
 $('refreshModels').addEventListener('click', refreshModels);
 $('chooseWorkspace').addEventListener('click', async () => {
   const p = await api.chooseWorkspace(); settings.workspace = p;
@@ -140,14 +142,14 @@ function setRunning(on) {
 async function start() {
   const task = $('task').value.trim();
   if (!task || running) return;
-  if (!settings.leadModel) { alert('Pick a lead model first (left panel).'); return; }
   add(div('user-msg')).textContent = task;
-  add(div('mode-tag', { auto: 'Auto', direct: 'Direct', team: 'Team', debate: 'Debate', review: 'Review loop' }[mode]));
+  add(div('mode-tag', { auto: 'Auto', direct: 'Direct', deep: 'Deep', team: 'Team', debate: 'Debate', review: 'Review loop' }[mode] + ($('localOnly').checked ? ' · 🔒 private' : '')));
   showView('chat');
   transcript.push(`## You (${mode})\n\n${task}\n`);
   $('task').value = '';
   setRunning(true);
-  await api.run(mode, task);
+  await api.run(mode, task, $('localOnly').checked);
+  refreshCompute();
   setRunning(false);
   $('task').focus();
 }
@@ -199,10 +201,11 @@ api.onEvent((ev) => {
     }
     case 'route': {
       const el = add(div('route'));
-      el.innerHTML = 'Coordinator chose <b></b>: <span></span>';
-      el.querySelector('b').textContent = { direct: 'Direct answer', team: 'Team', debate: 'Debate', review: 'Review loop' }[ev.mode] || ev.mode;
+      if (ev.mode === 'self') { el.innerHTML = '✓ <b>Easy task</b>: <span></span>'; el.querySelector('span').textContent = ev.reason; break; }
+      el.innerHTML = '⬆ Escalated to <b></b> on the strongest models: <span></span>';
+      el.querySelector('b').textContent = { deep: 'the Expert', team: 'the Team', debate: 'a Debate', review: 'a Review loop', direct: 'Direct' }[ev.mode] || ev.mode;
       el.querySelector('span').textContent = ev.reason;
-      transcript.push(`_Coordinator chose ${ev.mode}: ${ev.reason}_\n`);
+      transcript.push(`_Routing: ${ev.mode}: ${ev.reason}_\n`);
       break;
     }
     case 'memory_saved': add(div('brainnote')).textContent = `🧠 ${ev.by} saved to memory: ${ev.text}`; break;
@@ -223,9 +226,25 @@ api.onEvent((ev) => {
       el.innerHTML = `<div class="who"><span class="spinner"></span><span class="name"></span><span class="model"></span></div>
         <div class="thinking" hidden></div><div class="body md"></div>`;
       el.querySelector('.name').textContent = ev.name;
-      el.querySelector('.model').textContent = ev.model;
-      if (ev.quiet) { el.querySelector('.body').hidden = true; el.querySelector('.model').textContent += ev.name === 'Coordinator' ? ' · deciding how to handle this…' : ' · making a plan…'; }
-      agents[ev.id] = { el, name: ev.name, bodyEl: el.querySelector('.body'), thinkEl: el.querySelector('.thinking'), text: '', thinking: '' };
+      el.querySelector('.model').textContent = ev.tier === 'fast' ? 'fast tier' : 'power tier';
+      if (ev.quiet) { el.querySelector('.body').hidden = true; el.querySelector('.model').textContent += ' · making a plan…'; }
+      agents[ev.id] = { el, quiet: !!ev.quiet, name: ev.name, bodyEl: el.querySelector('.body'), thinkEl: el.querySelector('.thinking'), text: '', thinking: '' };
+      break;
+    }
+    case 'agent_model': {
+      const a = agents[ev.id]; if (!a) break;
+      const m = a.el.querySelector('.model');
+      m.textContent = `${ev.provider} · ${ev.model}${a.quiet ? ' · making a plan…' : ''}`;
+      m.className = `model ${ev.kind}`;
+      if (ev.after) {
+        const sw = div('switch'); sw.textContent = `↪ Switched to ${ev.provider} · ${ev.model} (previous: ${ev.after})`;
+        a.el.insertBefore(sw, a.el.querySelector('.thinking'));
+      }
+      break;
+    }
+    case 'agent_reset': {
+      const a = agents[ev.id]; if (!a) break;
+      a.text = ''; a.thinking = ''; queueRender(ev.id);
       break;
     }
     case 'token': agents[ev.id].text += ev.text; queueRender(ev.id); break;
@@ -432,5 +451,145 @@ $('kbSearch').addEventListener('click', async () => {
   });
 });
 $('kbQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('kbSearch').click(); });
+
+// ---------------- compute (cloud GPUs + this PC) ----------------
+const STATE_TEXT = { ready: 'ready', partial: 'partly limited', cooling: 'cooling down', off: 'off', 'no key': 'needs a free key', 'no model': 'no model chosen' };
+async function refreshCompute() {
+  const rows = await api.providers.status();
+  const box = $('computeList'); box.innerHTML = '';
+  rows.forEach((r) => {
+    const el = div('crow' + (['off', 'no key', 'no model'].includes(r.state) ? ' inactive' : ''));
+    el.innerHTML = '<span class="dot"></span><span class="nm"></span><span class="st"></span>';
+    el.querySelector('.dot').className = 'dot ' + r.state.replace(' ', '-');
+    el.querySelector('.nm').textContent = (r.id === 'local' ? '🖥 ' : '☁ ') + r.name;
+    const cd = r.cooldowns[0];
+    el.querySelector('.st').textContent = (r.state === 'cooling' || r.state === 'partial') && cd ? `${cd.reason} · ${cd.minutesLeft}m` : STATE_TEXT[r.state] + (r.requestsToday ? ` · ${r.requestsToday} today` : '');
+    el.title = r.cooldowns.map((c) => `${c.model === '*' ? 'all models' : c.model}: ${c.reason}${c.detail ? ` (${c.detail})` : ''}`).join('\n');
+    box.appendChild(el);
+  });
+}
+setInterval(() => { if (!document.hidden) refreshCompute(); }, 15000);
+$('resetCooldowns').addEventListener('click', async () => { await api.providers.resetCooldowns(); refreshCompute(); });
+
+// ---------------- cloud GPU settings ----------------
+$('manageCloud').addEventListener('click', () => { $('cloudModal').classList.remove('hidden'); renderProviders(); });
+$('cloudClose').addEventListener('click', () => { $('cloudModal').classList.add('hidden'); refreshCompute(); });
+const modelCache = {};
+
+async function saveProviders(list) { await save({ providers: list }); }
+
+function renderProviders() {
+  const box = $('providerList'); box.innerHTML = '';
+  const list = settings.providers || [];
+  list.forEach((p, idx) => {
+    const preset = settings.presets[p.preset] || settings.presets.custom;
+    const card = div('pcard' + (p.enabled ? '' : ' off'));
+    card.innerHTML = `
+      <div class="head">
+        <span class="title"></span>
+        <label class="check nomargin"><input type="checkbox" class="en"> On</label>
+        <button class="ghost up" title="Try earlier">↑</button><button class="ghost down" title="Try later">↓</button>
+        ${p.preset === 'custom' ? '<button class="ghost rm">Remove</button>' : ''}
+      </div>
+      <div class="note"></div>
+      ${p.preset === 'custom' ? '<div class="keyrow"><input class="nm" type="text" placeholder="Name"><input class="url" type="text" placeholder="Base URL, e.g. http://192.168.1.20:11434/v1"></div>' : ''}
+      <div class="keyrow">
+        <input class="key" type="password" placeholder="${p.hasKey ? 'Key saved (type a new one to replace it)' : (p.preset === 'custom' ? 'API key (optional)' : 'Paste your free API key')}">
+        <button class="ghost savekey">Save key</button>
+        ${preset.keyUrl ? '<button class="ghost getkey">Get a free key ↗</button>' : ''}
+        <button class="ghost load">Load models</button>
+      </div>
+      <div class="grid">
+        <label>Fast model <small>(easy tasks)</small><select class="fast"></select></label>
+        <label>Strength<input class="fastp" type="number" min="1" max="10"></label>
+        <label>Power model <small>(hard tasks)</small><select class="power"></select></label>
+        <label>Strength<input class="powerp" type="number" min="1" max="10"></label>
+      </div>
+      <div class="row testrow"><button class="ghost test">Test</button><span class="msg"></span></div>`;
+    card.querySelector('.title').textContent = `${idx + 1}. ${p.name}`;
+    card.querySelector('.note').textContent = preset.note || '';
+    card.querySelector('.en').checked = !!p.enabled;
+    const msg = card.querySelector('.msg');
+    const say = (t, cls = '') => { msg.textContent = t; msg.className = 'msg ' + cls; };
+    const update = async (patch) => { Object.assign(p, patch); await saveProviders(list); };
+
+    const fillModels = (models) => {
+      for (const [cls, key] of [['.fast', 'fastModel'], ['.power', 'powerModel']]) {
+        const sel = card.querySelector(cls); sel.innerHTML = '';
+        sel.add(new Option('(none)', ''));
+        const all = [...new Set([...(models || []), p[key]].filter(Boolean))];
+        all.forEach((m) => sel.add(new Option(m, m)));
+        sel.value = p[key] || '';
+      }
+    };
+    fillModels(modelCache[p.id]);
+    card.querySelector('.fastp').value = p.fastPower ?? '';
+    card.querySelector('.powerp').value = p.powerPower ?? '';
+    card.querySelector('.fastp').placeholder = card.querySelector('.powerp').placeholder = 'auto';
+
+    card.querySelector('.en').onchange = async (e) => { await update({ enabled: e.target.checked }); renderProviders(); };
+    card.querySelector('.up').onclick = async () => { if (idx > 0) { [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]]; await saveProviders(list); renderProviders(); } };
+    card.querySelector('.down').onclick = async () => { if (idx < list.length - 1) { [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]]; await saveProviders(list); renderProviders(); } };
+    if (card.querySelector('.rm')) card.querySelector('.rm').onclick = async () => { if (confirm(`Remove ${p.name}?`)) { list.splice(idx, 1); await api.providers.setKey(p.id, ''); await saveProviders(list); renderProviders(); } };
+    if (card.querySelector('.nm')) {
+      card.querySelector('.nm').value = p.name; card.querySelector('.url').value = p.baseUrl || '';
+      card.querySelector('.nm').onchange = (e) => update({ name: e.target.value.trim() || 'Custom' });
+      card.querySelector('.url').onchange = (e) => update({ baseUrl: e.target.value.trim().replace(/\/$/, '') });
+    }
+    if (card.querySelector('.getkey')) card.querySelector('.getkey').onclick = () => api.providers.openKeyPage(preset.keyUrl);
+    card.querySelector('.savekey').onclick = async () => {
+      const k = card.querySelector('.key').value.trim(); if (!k) return;
+      settings = await api.providers.setKey(p.id, k);
+      card.querySelector('.key').value = ''; say('Key saved. Loading models…', 'ok');
+      await loadModelsFor();
+    };
+    const loadModelsFor = async () => {
+      say('Loading models…');
+      const r = await api.providers.models(p.id);
+      if (!r.ok) return say(r.error, 'bad');
+      modelCache[p.id] = r.models;
+      // Pick sensible defaults the first time.
+      const usable = r.models.filter((m) => !/embed|whisper|tts|guard|rerank|moderation|vision|ocr|audio|image/i.test(m));
+      if (!p.powerModel || !p.fastModel) {
+        const score = (m) => guessPower(m);
+        const sorted = [...usable].sort((a, b) => score(b) - score(a));
+        if (!p.powerModel && sorted[0]) p.powerModel = sorted[0];
+        if (!p.fastModel && sorted.length) p.fastModel = [...sorted].reverse().find((m) => score(m) >= 5) || sorted[sorted.length - 1];
+        await saveProviders(list);
+      }
+      fillModels(r.models);
+      say(`${r.models.length} models available. Check the picks below, then Test.`, 'ok');
+    };
+    card.querySelector('.load').onclick = loadModelsFor;
+    card.querySelector('.fast').onchange = (e) => update({ fastModel: e.target.value });
+    card.querySelector('.power').onchange = (e) => update({ powerModel: e.target.value });
+    card.querySelector('.fastp').onchange = (e) => update({ fastPower: e.target.value ? Number(e.target.value) : null });
+    card.querySelector('.powerp').onchange = (e) => update({ powerPower: e.target.value ? Number(e.target.value) : null });
+    card.querySelector('.test').onclick = async () => {
+      say('Testing…');
+      const r = await api.providers.test(p.id);
+      say(r.ok ? `Working: replied "${r.reply}" in ${(r.ms / 1000).toFixed(1)}s` : r.error, r.ok ? 'ok' : 'bad');
+      refreshCompute();
+    };
+    box.appendChild(card);
+  });
+}
+$('addCustom').addEventListener('click', async () => {
+  const list = settings.providers || [];
+  list.push({ id: `custom_${Date.now().toString(36)}`, preset: 'custom', name: 'Custom', baseUrl: '', enabled: true, fastModel: '', powerModel: '', fastPower: null, powerPower: null });
+  await saveProviders(list); renderProviders();
+});
+
+// Same rough strength guess as the main process (1-10), used to suggest models.
+function guessPower(id) {
+  const s = id.toLowerCase();
+  if (/embed|whisper|tts|guard|rerank|moderation/.test(s)) return 0;
+  if (/(^|[-/])pro([-.]|$)|ultra|opus|405b|671b|deepseek-(v3|v4|r1)|kimi|qwen3?[.-]?(235|480)|nemotron.*(ultra|super)|gpt-oss-120b/.test(s)) return 9;
+  const m = s.match(/(\d+(?:\.\d+)?)b\b/);
+  if (m) { const b = parseFloat(m[1]); return b >= 200 ? 9 : b >= 65 ? 8 : b >= 27 ? 7 : b >= 13 ? 6 : b >= 7 ? 5 : b >= 3 ? 3 : 2; }
+  if (/flash-lite|mini|nano|small|lite/.test(s)) return 5;
+  if (/flash|haiku|turbo/.test(s)) return 7;
+  return 6;
+}
 
 loadSettings();

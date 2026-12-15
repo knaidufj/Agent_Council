@@ -11,11 +11,20 @@
     <div class="brand"><span class="dot"></span>Agent Council</div>
 
     <section>
-      <h3>Models</h3>
+      <h3>Compute <small class="muted">· tried top to bottom</small></h3>
+      <div id="computeList" class="compute"></div>
+      <div class="row">
+        <button id="manageCloud" class="ghost">☁ Manage cloud GPUs</button>
+        <button id="resetCooldowns" class="ghost" title="Try every service again now">↻</button>
+      </div>
+    </section>
+
+    <section>
+      <h3>This PC <small class="muted">· used when the cloud is exhausted</small></h3>
       <div id="ollamaStatus" class="status">Checking Ollama…</div>
-      <label>Lead model <small>(planner, judge, critic)</small>
+      <label>Power model <small>(hard tasks)</small>
         <select id="leadModel"></select></label>
-      <label>Worker model <small>(specialists, debaters, maker)</small>
+      <label>Fast model <small>(easy tasks)</small>
         <select id="workerModel"></select></label>
       <button id="refreshModels" class="ghost">Refresh models</button>
     </section>
@@ -70,8 +79,9 @@
   <main>
     <header>
       <div class="modes" id="modes">
-        <button data-mode="auto" class="active" title="The Coordinator reads your task and picks the best way to handle it">Auto</button>
-        <button data-mode="direct" title="One assistant answers. Fastest">Direct</button>
+        <button data-mode="auto" class="active" title="The Assistant reads everything, does easy tasks itself and hands hard ones to the strongest agents">Auto</button>
+        <button data-mode="direct" title="One assistant on a fast model. Fastest">Direct</button>
+        <button data-mode="deep" title="One expert on the strongest model available">Deep</button>
         <button data-mode="team" title="A planner splits the job, specialists do the steps, a reviewer checks">Team</button>
         <button data-mode="debate" title="Agents argue different sides, then a judge decides">Debate</button>
         <button data-mode="review" title="A maker drafts, a critic pushes back until it's right">Review loop</button>
@@ -95,6 +105,7 @@
       <textarea id="task" rows="3" placeholder="e.g. Research frozen fries suppliers in NZ and Australia, compare prices, and save a summary table to suppliers.md"></textarea>
       <div class="actions">
         <span id="runState"></span>
+        <label class="check private" title="Keep this task on this PC: no cloud services are used"><input type="checkbox" id="localOnly" /> 🔒 Private (this PC only)</label>
         <button id="stop" class="danger" disabled>Stop</button>
         <button id="run" class="primary">Run ⏎</button>
       </div>
@@ -154,6 +165,21 @@
       </div>
     </div>
   </main>
+
+  <div id="cloudModal" class="modal hidden">
+    <div class="card wide">
+      <div class="row spread">
+        <h2>☁ Cloud GPUs</h2>
+        <button id="cloudClose" class="ghost">Done</button>
+      </div>
+      <p>Free cloud AI services run first, top to bottom. When one hits its free limit, fails or is slow, the next takes over; your own GPU is the last resort.
+        Each needs a free API key. <b>What you ask, plus any memories and document passages the agents use, is sent to these services</b>; tick 🔒 Private next to Run for tasks that should stay on this PC.</p>
+      <div id="providerList"></div>
+      <div class="row">
+        <button id="addCustom" class="ghost">+ Add custom service</button>
+      </div>
+    </div>
+  </div>
 
   <div id="approval" class="modal hidden">
     <div class="card">

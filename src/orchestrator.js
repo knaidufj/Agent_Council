@@ -2,13 +2,15 @@
 //   team    – a Planner splits the job, specialists do each step, a Reviewer checks, the Planner writes the answer
 //   debate  – debaters argue from different angles over several rounds, a Judge decides
 //   review  – a Maker drafts, a Critic finds problems, the Maker fixes them, until the Critic approves
-//   direct  – one Assistant answers (for simple questions)
-//   auto    – the Coordinator reads the task and picks one of the above
+//   direct  – one Assistant answers on a fast model (simple questions)
+//   deep    – one Expert answers on the strongest model available
+//   auto    – the front-desk Assistant reads everything, handles easy tasks itself,
+//             and escalates hard ones to deep / team / debate / review on the strongest models
 
-const { runAgent } = require('./agent');
+const { runAgent, extractJSON } = require('./agent');
 
 const COLORS = {
-  coordinator: '#ffffff', assistant: '#7c9cff', planner: '#7c9cff', researcher: '#3fc1a5', coder: '#f2a541', writer: '#e86fa8', analyst: '#b48cf2',
+  expert: '#f5d547', assistant: '#7c9cff', planner: '#7c9cff', researcher: '#3fc1a5', coder: '#f2a541', writer: '#e86fa8', analyst: '#b48cf2',
   reviewer: '#ef6b5b', judge: '#f5d547', maker: '#3fc1a5', critic: '#ef6b5b',
   debaters: ['#5fb0f5', '#f2845c', '#8fd16a', '#c58cf2'],
 };
@@ -56,7 +58,7 @@ async function team(task, ctx, previous) {
   };
 
   const planText = await runAgent({
-    name: 'Planner', role: 'planner', color: COLORS.planner, model: settings.leadModel, ctx,
+    name: 'Planner', role: 'planner', color: COLORS.planner, tier: 'power', ctx,
     system: `${BASE(ctx)}\nYou are the Planner. Break the user's task into 1-${settings.maxSteps || 5} concrete steps, ` +
       `each handled by one specialist: ${Object.entries(SPECIALISTS).map(([k, v]) => `${k} (${v.brief})`).join('; ')}. ` +
       `Steps run in order and each specialist sees earlier results. Use as few steps as the task needs; a simple question needs one. ` +
@@ -67,7 +69,7 @@ async function team(task, ctx, previous) {
   });
 
   let plan;
-  try { plan = JSON.parse(planText); } catch { plan = null; }
+  plan = extractJSON(planText);
   if (!plan || !Array.isArray(plan.steps) || !plan.steps.length) {
     plan = { goal: task, steps: [{ role: 'analyst', task }] };
   }
@@ -80,7 +82,7 @@ async function team(task, ctx, previous) {
     const earlier = results.map((r, j) => `Step ${j + 1} (${r.role}): ${r.task}\nResult:\n${clip(r.output, 3000)}`).join('\n\n');
     const out = await runAgent({
       name: `${s.role[0].toUpperCase()}${s.role.slice(1)}`, role: s.role, color: COLORS[s.role],
-      model: settings.workerModel || settings.leadModel, toolset: SPECIALISTS[s.role].toolset, ctx,
+      tier: 'power', toolset: SPECIALISTS[s.role].toolset, ctx,
       system: `${BASE(ctx)}\nYou are the ${s.role}. ${SPECIALISTS[s.role].brief} ` +
         `Do only your step, then give a complete report of what you found or made.`,
       history: [{
@@ -97,7 +99,7 @@ async function team(task, ctx, previous) {
   let review = '';
   if (settings.teamReview !== false) {
     review = await runAgent({
-      name: 'Reviewer', role: 'reviewer', color: COLORS.reviewer, model: settings.leadModel, toolset: 'readonly', ctx,
+      name: 'Reviewer', role: 'reviewer', color: COLORS.reviewer, tier: 'power', toolset: 'readonly', ctx,
       system: `${BASE(ctx)}\nYou are the Reviewer. Check the team's work for mistakes, gaps, or claims without support. ` +
         `You can open workspace files to check them. List concrete problems, or say "No problems found."`,
       history: [{ role: 'user', content: `Request: ${task}\n\nTeam's work:\n${allWork}` }],
@@ -105,7 +107,7 @@ async function team(task, ctx, previous) {
   }
 
   return await runAgent({
-    name: 'Planner', role: 'planner', color: COLORS.planner, model: settings.leadModel, ctx,
+    name: 'Planner', role: 'planner', color: COLORS.planner, tier: 'power', ctx,
     system: `${BASE(ctx)}\nYou are the Planner writing the final answer for the user. Combine the team's results into one clear, ` +
       `complete answer. Fix anything the Reviewer flagged where you can, and say plainly what is still uncertain. ` +
       `Mention any files the team saved.`,
@@ -133,7 +135,7 @@ async function debate(task, ctx, previous) {
       const p = people[i];
       const sofar = transcript.map((t) => `[${t.name}, round ${t.round}]: ${clip(t.text, 1500)}`).join('\n\n');
       const text = await runAgent({
-        name: p.name, role: 'debater', color: COLORS.debaters[i], model: settings.workerModel || settings.leadModel,
+        name: p.name, role: 'debater', color: COLORS.debaters[i], tier: 'power',
         toolset: settings.debateWebSearch === false ? 'none' : 'research', ctx,
         system: `${BASE(ctx)}\nYou are the ${p.name} in a structured discussion. ${p.view} ` +
           `Round ${r} of ${rounds}. ${r === 1 ? 'Give your opening position.' : 'Respond directly to the points others made; concede where they are right.'} ` +
@@ -145,7 +147,7 @@ async function debate(task, ctx, previous) {
   }
 
   return await runAgent({
-    name: 'Judge', role: 'judge', color: COLORS.judge, model: settings.leadModel, ctx,
+    name: 'Judge', role: 'judge', color: COLORS.judge, tier: 'power', ctx,
     system: `${BASE(ctx)}\nYou are the Judge. Read the whole discussion, weigh the arguments fairly, and give the user ` +
       `a clear conclusion: what is agreed, where they disagree and why, and your recommendation with next steps.`,
     history: [{ role: 'user', content: `Question: ${task}\n\nDiscussion:\n${transcript.map((t) => `[${t.name}, round ${t.round}]: ${t.text}`).join('\n\n')}` }],
@@ -161,7 +163,7 @@ async function reviewLoop(task, ctx, previous) {
 
   for (let r = 1; r <= maxRounds; r++) {
     draft = await runAgent({
-      name: 'Maker', role: 'maker', color: COLORS.maker, model: settings.workerModel || settings.leadModel, toolset: 'all', ctx,
+      name: 'Maker', role: 'maker', color: COLORS.maker, tier: 'power', toolset: 'all', ctx,
       system: `${BASE(ctx)}\nYou are the Maker. Complete the task fully. You can use every tool. ` +
         (r > 1 ? 'Fix every point the Critic raised, then give the full updated result (not just the changes).' : ''),
       history: [{
@@ -171,7 +173,7 @@ async function reviewLoop(task, ctx, previous) {
     });
 
     feedback = await runAgent({
-      name: 'Critic', role: 'critic', color: COLORS.critic, model: settings.leadModel, toolset: 'readonly', ctx,
+      name: 'Critic', role: 'critic', color: COLORS.critic, tier: 'power', toolset: 'readonly', ctx,
       system: `${BASE(ctx)}\nYou are the Critic. Check the Maker's work strictly against the task: correctness, completeness, clarity. ` +
         `You may open workspace files to check them. If it is good enough to hand to the user, reply with the single word APPROVED on the first line, ` +
         `then optional minor notes. Otherwise list the specific fixes needed.`,
@@ -183,54 +185,75 @@ async function reviewLoop(task, ctx, previous) {
   return draft;
 }
 
-// ------------------------------------------------------------------ DIRECT
+// ------------------------------------------------------------------ DIRECT (fast model)
 async function direct(task, ctx, previous) {
   return await runAgent({
-    name: 'Assistant', role: 'assistant', color: COLORS.assistant, model: ctx.settings.leadModel, toolset: 'all', ctx,
+    name: 'Assistant', role: 'assistant', color: COLORS.assistant, tier: 'fast', toolset: 'all', ctx,
     system: `${BASE(ctx)}\nYou are the Assistant. Answer the user's request directly and completely, using tools only when they help.`,
     history: [{ role: 'user', content: task + memoryBlock(previous) }],
   });
 }
 
-// ------------------------------------------------------------------ AUTO (the Coordinator)
-async function auto(task, ctx, previous) {
-  const { settings, emit } = ctx;
-  const schema = {
-    type: 'object',
-    properties: {
-      mode: { type: 'string', enum: ['direct', 'team', 'debate', 'review'] },
-      reason: { type: 'string' },
-      debaters: { type: 'integer', minimum: 2, maximum: 4 },
-      rounds: { type: 'integer', minimum: 1, maximum: 3 },
-    },
-    required: ['mode', 'reason'],
-  };
-  const text = await runAgent({
-    name: 'Coordinator', role: 'coordinator', color: COLORS.coordinator, model: settings.leadModel, quiet: true, format: schema, ctx,
-    system: `${BASE(ctx)}\nYou are the Coordinator, the brain that decides how the team should handle a request. Choose ONE mode:\n` +
-      `- direct: a simple question, quick fact, short piece of writing, or a follow-up. One assistant answers. (Fastest; choose this whenever it is enough.)\n` +
-      `- team: a multi-part job needing different skills, e.g. research + calculations + a saved report.\n` +
-      `- debate: a decision, judgement or open question where different viewpoints help ("should we…", "which is better…").\n` +
-      `- review: one piece of work that must be right, e.g. code, a formal letter, a contract clause, a calculation.\n` +
-      `For debate you may set debaters (2-4) and rounds (1-3). Give a one-sentence reason. Reply with JSON only.`,
+// ------------------------------------------------------------------ DEEP (strongest model, one expert)
+async function deep(task, ctx, previous) {
+  return await runAgent({
+    name: 'Expert', role: 'expert', color: COLORS.expert, tier: 'power', toolset: 'all', ctx,
+    system: `${BASE(ctx)}\nYou are the Expert, the strongest model on the team, given this task because it needs careful thinking. ` +
+      `Work step by step, check your reasoning and any numbers, use tools to verify facts, and give a complete, well-organised answer.`,
     history: [{ role: 'user', content: task + memoryBlock(previous) }],
   });
-  let pick;
-  try { pick = JSON.parse(text); } catch { pick = null; }
-  if (!pick || !MODES[pick.mode] || pick.mode === 'auto') pick = { mode: 'team', reason: 'Could not read the Coordinator\'s choice, so using Team.' };
-  if (pick.mode === 'debate') {
-    if (pick.debaters) ctx.settings.debaters = pick.debaters;
-    if (pick.rounds) ctx.settings.debateRounds = pick.rounds;
-  }
-  emit({ type: 'route', mode: pick.mode, reason: pick.reason || '' });
-  ctx.chosenMode = pick.mode;
-  return await MODES[pick.mode](task, ctx, previous);
 }
 
-const MODES = { direct, team, debate, review: reviewLoop, auto };
+// ------------------------------------------------------------------ AUTO (front-desk Assistant decides)
+const ESCALATE = {
+  type: 'function',
+  function: {
+    name: 'escalate',
+    description: 'Hand this task to stronger agents because it needs deep thinking or heavy processing. Call it INSTEAD of answering.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string', enum: ['deep', 'team', 'debate', 'review'],
+          description: 'deep = one expert on the strongest model (hard reasoning, maths, analysis, long writing); ' +
+            'team = several specialists for a multi-part job (research + calculations + saved report); ' +
+            'debate = a decision or judgement that benefits from several viewpoints; ' +
+            'review = one piece of work that must be right (code, contract wording, formal letter).',
+        },
+        reason: { type: 'string', description: 'One sentence: why this needs escalating.' },
+      },
+      required: ['mode', 'reason'],
+    },
+  },
+};
+
+async function auto(task, ctx, previous) {
+  const { emit } = ctx;
+  ctx.escalation = null;
+  const answer = await runAgent({
+    name: 'Assistant', role: 'assistant', color: COLORS.assistant, tier: 'fast', toolset: 'all', extraTools: [ESCALATE], ctx,
+    system: `${BASE(ctx)}\nYou are the front-desk Assistant. First read ALL of the user's instructions carefully, including any earlier context and the brain's notes above.\n` +
+      `Then decide:\n` +
+      `- EASY (a quick question, a lookup, a short message or summary, a simple calculation, a follow-up): handle it yourself now, completely. You may use tools.\n` +
+      `- HARD (needs deep reasoning, multi-step analysis or planning, large or careful calculations, comparing many options, long documents, important decisions, code that must work): ` +
+      `do NOT attempt it. Call the escalate tool with the best mode, and the strongest available agents will take over.\n` +
+      `If you are unsure, prefer escalating.`,
+    history: [{ role: 'user', content: task + memoryBlock(previous) }],
+  });
+  if (!ctx.escalation) {
+    emit({ type: 'route', mode: 'self', reason: 'The Assistant handled it directly on a fast model.' });
+    ctx.chosenMode = 'direct';
+    return answer;
+  }
+  const mode = ['deep', 'team', 'debate', 'review'].includes(ctx.escalation.mode) ? ctx.escalation.mode : 'deep';
+  emit({ type: 'route', mode, reason: ctx.escalation.reason || '' });
+  ctx.chosenMode = mode;
+  return await MODES[mode](task, ctx, previous);
+}
+
+const MODES = { direct, deep, team, debate, review: reviewLoop, auto };
 
 async function run(mode, task, ctx, previous = []) {
-  if (!ctx.settings.leadModel) throw new Error('Pick a model in Settings first.');
   const fn = MODES[mode];
   if (!fn) throw new Error(`Unknown mode ${mode}`);
   ctx.chosenMode = mode;

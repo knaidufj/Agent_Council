@@ -1,13 +1,14 @@
 # Agent Council
 
-A desktop app where several AI agents plan, argue, check each other's work and get tasks done, all running locally on your PC through Ollama. Nothing leaves your machine except the web searches and pages the agents choose to open.
+A desktop app where several AI agents plan, argue, check each other's work and get tasks done. They run on free cloud GPUs first (NVIDIA Build, Google Gemini, Groq, OpenRouter, Cerebras), switch to the next service when one hits its free limit, and fall back to your own GPU through Ollama when the cloud is used up. Tick **🔒 Private** for any task that must stay on your PC.
 
 ## Ways the agents work
 
 | Mode | Who takes part | Good for |
 |---|---|---|
-| **Auto** (default) | The **Coordinator** reads your task and picks one of the modes below for you, with a one-line reason | Everyday use |
-| **Direct** | One Assistant with every tool | Quick questions and follow-ups |
+| **Auto** (default) | The front-desk **Assistant** (fast model) reads all your instructions. Easy task: it answers itself. Hard task: it escalates to Deep, Team, Debate or Review, which run on the **strongest model available** | Everyday use |
+| **Direct** | One Assistant on a fast model, every tool | Quick questions and follow-ups |
+| **Deep** | One Expert on the strongest model available | Hard reasoning, analysis, long writing |
 | **Team** | Planner splits the job → Researcher / Coder / Writer / Analyst each do a step → Reviewer checks → Planner writes the final answer | Multi-part jobs: "research X, compare it, save a report" |
 | **Debate** | Advocate, Skeptic, Pragmatist (and Outsider) argue over 1–4 rounds → Judge decides | Decisions and "should we…?" questions |
 | **Review loop** | Maker does the task → Critic finds problems → Maker fixes them, until the Critic says APPROVED | Getting one piece of work right: code, a letter, a spreadsheet script |
@@ -23,7 +24,6 @@ Open it with the **🧠 Brain** button. Everything is stored as plain JSON in th
 | **Long-term memory** | Facts, preferences and a log of past tasks, kept between sessions | After each task the **Memory Keeper** saves what's worth knowing next time. Agents can also use the `remember` tool, and you can add, edit or delete anything |
 | **Knowledge base** | Your own documents (PDF, Word, Excel, CSV, text, HTML), split into parts and indexed for search | **+ Add documents**. Agents search it with `search_knowledge`, and the best-matching passages are handed to them automatically |
 | **Lessons** | Rules the agents follow on similar tasks | Rate a final answer 👍 or 👎 and say what to change; the **Coach** turns it into lessons. You can add your own too |
-| **Coordinator** | Decides how each task is handled | Built in: use the **Auto** tab |
 
 Before each task the brain recalls the relevant memories, lessons and document passages and gives them to every agent. The chat shows what it recalled ("🧠 Brain recalled…"), and what it saved afterwards.
 
@@ -43,6 +43,29 @@ If the brain recalls too much or too little, the score limits are in `src/brain/
 
 Each tool can be switched off in the left panel.
 
+## Where the thinking happens: cloud GPUs first, then your PC
+
+Every agent asks for either a **fast** model (easy work, the front-desk Assistant, memory upkeep) or a **power** model (escalated work). The left panel lists the order they're tried in.
+
+1. **Cloud services, top to bottom.** For power work the strongest cloud model goes first.
+2. When a service answers "rate limited", "daily limit reached", "out of credits", errors or doesn't reply within 60 seconds, it **cools down** (from 1 minute to a few hours, depending on the reason) and the next one takes over mid-task. The agent's card shows the switch.
+3. When every cloud option is cooling down or missing a key, **this PC's** Ollama models are used.
+
+**Setting up the free services** (☁ Manage cloud GPUs): click **Get a free key**, sign up, paste the key, **Save key**. The app loads that service's models and suggests a fast and a power model; change them if you like, then **Test**. Use ↑ ↓ to change the order. Keys are encrypted with your operating system's keychain.
+
+| Service | Runs on | Free allowance (changes often, check their site) |
+|---|---|---|
+| NVIDIA Build | NVIDIA DGX Cloud GPUs | Free API access to many open models, rate-limited |
+| Google Gemini | Google's servers | Daily limits per model; free-tier data may be used by Google to improve its products |
+| Groq | Groq LPU chips | Per-minute and per-day limits per model |
+| OpenRouter | Various providers | Only `:free` models are listed, so nothing is charged |
+| Cerebras | Cerebras chips | Daily allowance |
+| Custom | Anything OpenAI-compatible | e.g. a rented GPU server or another PC running Ollama (`http://IP:11434/v1`) |
+
+**Why not Google Colab?** Colab's free tier doesn't allow running a model there as a server for another app (its rules ban remote proxies and bypassing the notebook to use a separate interface), and such sessions get shut down. The services above are designed for exactly this use.
+
+**Privacy.** With cloud services on, your task text and any memories and document passages the agents use are sent to them. Tick **🔒 Private (this PC only)** next to Run for anything sensitive; the brain's upkeep for that task stays local too. The brain's search model (`nomic-embed-text`) always runs on your PC.
+
 ## Setup (Linux, Windows or macOS)
 
 1. **Install Ollama**: https://ollama.com/download
@@ -60,11 +83,13 @@ Each tool can be switched off in the left panel.
    npm install
    npm start
    ```
-5. In the app: pick a **Lead model**, click **Choose folder** for the workspace (make a new empty folder, e.g. `~/agent-workspace`), type a task, press Enter.
+5. In the app: add at least one free cloud key (☁ Manage cloud GPUs), pick this PC's **Power model** as the fallback, click **Choose folder** for the workspace (make a new empty folder, e.g. `~/agent-workspace`), type a task, press Enter.
 
 ## Tips
 
-- **Same model for lead and workers is fastest on one GPU.** Two different 14B models won't both fit in 16 GB, so Ollama keeps swapping them in and out.
+- **On this PC, use one model for both power and fast** ("Same as power model") unless you have VRAM to spare; switching models costs seconds each time.
+- **Strength (1–10)** next to each cloud model decides which is "strongest" for escalated work. It's guessed from the model name; set it yourself if the guess is off.
+- **↻** next to Manage cloud GPUs clears all cool-downs, e.g. after a daily limit resets.
 - **Context size** (Advanced) defaults to 16,384 tokens. Raise it for long documents if your VRAM allows; lower it if runs are slow.
 - **Better search:** DuckDuckGo sometimes blocks automated searches. If results come back empty, run your own SearXNG (`docker run -d -p 8888:8080 searxng/searxng`, then turn on JSON output in its settings) and put `http://localhost:8888` in Advanced → SearXNG URL.
 - **Thinking models** (qwen3, deepseek-r1): tick "Show model thinking" to watch them reason. It's slower.
@@ -83,15 +108,16 @@ Each tool can be switched off in the left panel.
 ```
 main.js              Electron main process: window, settings, runs tasks
 preload.js           Safe bridge between the window and main process
-src/ollama.js        Streaming client for Ollama's /api/chat
+src/ollama.js        Streaming client for Ollama's /api/chat (this PC)
+src/providers/       Cloud services: presets, OpenAI-format client, and the Router (order, cool-downs, fail-over)
 src/tools.js         File, web and code tools + workspace sandbox
 src/agent.js         One agent: think → call tools → read results → answer
-src/orchestrator.js  Auto (Coordinator), Direct, Team, Debate and Review loop
+src/orchestrator.js  Auto (Assistant + escalation), Direct, Deep, Team, Debate and Review loop
 src/brain/index.js   Memory, knowledge base, lessons, Memory Keeper and Coach
 src/brain/embed.js   Embedding search + keyword fallback
 src/brain/extract.js Reading PDF, Word, Excel and text files
 renderer/            The interface (HTML, CSS, JS)
-test/mock-run.js     Runs every mode and the brain against a fake Ollama (npm test)
+test/mock-run.js     Runs every mode, the brain and cloud fail-over against fake servers (npm test)
 ```
 
 ## Ideas for later

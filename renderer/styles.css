@@ -18,7 +18,7 @@ label { display: block; font-size: 13px; margin-bottom: 10px; }
 label small { color: var(--muted); }
 label.check { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
 label.warn { color: #f2a541; }
-select, input[type=text], input[type=number], textarea {
+select, input[type=text], input[type=number], input[type=password], textarea {
   width: 100%; margin-top: 4px; background: var(--panel2); color: var(--text); border: 1px solid var(--line);
   border-radius: 8px; padding: 7px 9px; font: inherit; outline: none;
 }
@@ -132,3 +132,31 @@ footer textarea { resize: vertical; min-height: 60px; }
 .feedback .thumb.on { border-color: var(--ok); background: rgba(63,193,165,.15); }
 .feedback .thumb.bad.on { border-color: var(--danger); background: rgba(239,107,91,.15); }
 .feedback .fbmsg { font-size: 12px; color: var(--muted); width: 100%; }
+
+.compute { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.crow { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 4px 8px; background: var(--panel2); border-radius: 6px; }
+.crow .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
+.crow .dot.ready { background: var(--ok); } .crow .dot.partial { background: #f5d547; } .crow .dot.cooling { background: #f2a541; }
+.crow .dot.off, .crow .dot.no-key, .crow .dot.no-model { background: #3a3f4c; }
+.crow .nm { flex: 1; } .crow .st { color: var(--muted); font-size: 11px; }
+.crow.inactive .nm { color: var(--muted); }
+label.private { margin: 0 6px 0 0; font-size: 12.5px; color: var(--muted); }
+.modal .card.wide { width: min(980px, 94vw); max-height: 90vh; overflow-y: auto; }
+.row.spread { justify-content: space-between; }
+.pcard { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 10px 0; background: var(--bg); }
+.pcard.off { opacity: .6; }
+.pcard .head { display: flex; gap: 10px; align-items: center; }
+.pcard .head .title { font-weight: 700; flex: 1; }
+.pcard .note { font-size: 12.5px; color: var(--muted); margin: 4px 0 8px; }
+.pcard .grid { display: grid; grid-template-columns: 1fr 80px 1fr 80px; gap: 8px; align-items: end; }
+.pcard .grid label { margin: 0; font-size: 12px; }
+.pcard input, .pcard select { margin-top: 3px; }
+.pcard .keyrow { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.pcard .keyrow input { margin: 0; flex: 1; }
+.pcard .msg { font-size: 12px; color: var(--muted); margin-top: 6px; white-space: pre-wrap; }
+.pcard .msg.ok { color: var(--ok); } .pcard .msg.bad { color: var(--danger); }
+.agent .switch { font-size: 11.5px; color: #f2a541; margin: 2px 0; }
+.agent .model.cloud::before { content: '☁ '; } .agent .model.local::before { content: '🖥 '; }
+
+.nomargin { margin: 0 !important; }
+.testrow { margin-top: 8px; }

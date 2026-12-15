@@ -7,6 +7,7 @@ const path = require('path');
 const assert = require('assert');
 const orchestrator = require('../src/orchestrator');
 const { Brain } = require('../src/brain');
+const { Router } = require('../src/providers/router');
 
 // Fake embeddings: the set of meaningful words hashed into 256 numbers, so text sharing words gets similar vectors.
 const { tokens } = require('../src/brain/embed');
@@ -20,7 +21,8 @@ function fakeEmbed(text) {
 }
 
 let calls = 0;
-let coordinatorPick = 'team';
+let cloudDown = false;          // when true every cloud service fails
+const served = { busy: 0, good: 0, local: 0 };
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (d) => (body += d));
@@ -30,17 +32,35 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ embeddings: b.input.map(fakeEmbed) }));
     }
+    const isOpenAI = req.url.includes('/chat/completions');
+    if (req.url.endsWith('/models')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ data: [{ id: 'cloud-small-8b' }, { id: 'cloud-big-70b' }, { id: 'text-embed-1' }] }));
+    }
+    if (req.url.startsWith('/busy/')) {
+      served.busy++;
+      res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '30' });
+      return res.end('{"error":{"message":"Rate limit reached for requests per minute"}}');
+    }
+    if (isOpenAI && cloudDown) {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      return res.end('{"error":{"message":"You exceeded your daily quota (RPD)"}}');
+    }
+    if (req.url.startsWith('/good/')) served.good++; else served.local++;
     calls++;
     const sys = b.messages?.[0]?.content || '';
     const last = b.messages[b.messages.length - 1];
+    const userText = b.messages.find((m) => m.role === 'user')?.content || '';
     let msg;
-    if (sys.includes('You are the Coordinator')) {
-      msg = { content: JSON.stringify({ mode: coordinatorPick, reason: `mock picked ${coordinatorPick}` }) };
+    if (sys.includes('front-desk Assistant') && last.role === 'user') {
+      const m = userText.match(/HARD:(\w+)/);
+      msg = m ? { content: '', tool_calls: [{ function: { name: 'escalate', arguments: { mode: m[1], reason: `needs ${m[1]}` } } }] }
+        : { content: 'easy answer from the Assistant' };
     } else if (sys.includes('Memory Keeper')) {
       msg = { content: JSON.stringify({ memories: [{ text: 'Kartik prefers prices in FJD.', type: 'preference' }, { text: 'Main fries supplier is in Christchurch.', type: 'fact' }] }) };
     } else if (sys.includes('You are the Coach')) {
       msg = { content: JSON.stringify({ lessons: ['Always include freight and duty in landed cost.'] }) };
-    } else if (b.format) {
+    } else if (b.format || b.response_format) {
       msg = { content: JSON.stringify({ goal: 'test goal', steps: [{ role: 'coder', task: 'write and run hello' }, { role: 'researcher', task: 'check the knowledge base' }] }) };
     } else if (sys.includes('You are the coder') && last.role === 'user') {
       msg = { content: '', tool_calls: [
@@ -58,8 +78,21 @@ const server = http.createServer((req, res) => {
     } else {
       msg = { content: `ok from ${sys.match(/You are the (\w+)/)?.[1] || 'agent'}${last.role === 'tool' ? ' (saw tool result: ' + last.content.slice(0, 40).replace(/\n/g, ' ') + ')' : ''}` };
     }
-    res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
     const text = msg.content;
+    if (isOpenAI) {
+      // OpenAI-style server-sent events, with tool-call arguments split across chunks like real services do.
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const send = (delta) => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`);
+      if (text) { send({ content: text.slice(0, 5) }); send({ content: text.slice(5) }); }
+      (msg.tool_calls || []).forEach((c, i) => {
+        const a = JSON.stringify(c.function.arguments);
+        send({ tool_calls: [{ index: i, id: `call_${i}`, type: 'function', function: { name: c.function.name, arguments: a.slice(0, 7) } }] });
+        send({ tool_calls: [{ index: i, function: { arguments: a.slice(7) } }] });
+      });
+      res.write('data: [DONE]\n\n');
+      return res.end();
+    }
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
     res.write(JSON.stringify({ message: { role: 'assistant', content: text.slice(0, 5) } }) + '\n');
     res.write(JSON.stringify({ message: { role: 'assistant', content: text.slice(5), tool_calls: msg.tool_calls }, done: true }) + '\n');
     res.end();
@@ -70,13 +103,21 @@ server.listen(0, async () => {
   const port = server.address().port;
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-'));
   const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-'));
+  const base = `http://127.0.0.1:${port}`;
   const settings = {
-    ollamaUrl: `http://127.0.0.1:${port}`, leadModel: 'mock', embedModel: 'nomic-embed-text', workspace: ws,
+    ollamaUrl: base, leadModel: 'local-power-8b', workerModel: 'local-fast-4b', embedModel: 'nomic-embed-text', workspace: ws,
     enabledTools: {}, maxToolSteps: 4, debaters: 2, debateRounds: 1, reviewRounds: 3,
+    providers: [
+      { id: 'busy', preset: 'custom', name: 'BusyCloud', baseUrl: `${base}/busy/v1`, enabled: true, fastModel: 'cloud-small-8b', powerModel: 'cloud-big-70b' },
+      { id: 'good', preset: 'groq', name: 'GoodCloud', baseUrl: `${base}/good/v1`, enabled: true, fastModel: 'cloud-small-8b', powerModel: 'cloud-big-70b' },
+      { id: 'nokey', preset: 'nvidia', name: 'NoKeyCloud', baseUrl: `${base}/x/v1`, enabled: true, fastModel: 'a', powerModel: 'b' },
+    ],
   };
+  const router = new Router(() => settings, (id) => (id === 'nokey' ? '' : 'test-key'));
   const brain = new Brain(brainDir, () => settings);
+  brain.router = router;
   const events = [];
-  const ctx = () => ({ brain, settings: { ...settings }, signal: new AbortController().signal, emit: (e) => events.push(e), requestApproval: async () => true });
+  const ctx = (extra = {}) => ({ brain, router, settings: { ...settings }, signal: new AbortController().signal, emit: (e) => events.push(e), requestApproval: async () => true, ...extra });
 
   try {
     // --- knowledge base ---
@@ -99,6 +140,7 @@ server.listen(0, async () => {
     // --- team mode with brain tools ---
     events.length = 0;
     const t = await orchestrator.run('team', 'lamb freight to Lautoka, and say hi', ctx());
+    console.log('  models used:', [...new Set(events.filter((e) => e.type === 'agent_model').map((e) => `${e.provider}:${e.model}`))].join(', '));
     const results = events.filter((e) => e.type === 'tool_result').map((e) => `${e.tool}: ${e.result.slice(0, 60).replace(/\n/g, ' ')}`);
     console.log('✓ team mode final:', t); results.forEach((r) => console.log('    tool', r));
     assert(results.some((r) => r.includes('hi from agent')), 'code should run');
@@ -106,15 +148,57 @@ server.listen(0, async () => {
     assert(results.some((r) => r.startsWith('remember: Saved')), 'agent should save memory');
     assert(events.some((e) => e.type === 'brain_context'), 'brain context should be shown: ' + JSON.stringify(events.filter((e) => e.type === 'notice')));
 
-    // --- auto mode routes ---
-    for (const pick of ['direct', 'debate', 'review']) {
-      coordinatorPick = pick; calls = 0; events.length = 0;
+    // --- routing order and fail-over ---
+    const order = (need) => router.order(need).map((e) => `${e.providerName}:${e.model}`);
+    console.log('✓ power order:', order('power').join(' → '));
+    console.log('✓ fast order: ', order('fast').join(' → '));
+    assert.deepStrictEqual(order('power').slice(0, 2), ['BusyCloud:cloud-big-70b', 'GoodCloud:cloud-big-70b']);
+    assert(order('power').at(-1).startsWith('This PC'), 'this PC comes last');
+    assert(!order('fast').some((x) => x.startsWith('NoKeyCloud')), 'services without a key are skipped');
+    const models = events.filter((e) => e.type === 'agent_model');
+    const sw = models.find((e) => e.after === 'Rate limited');
+    assert(sw && sw.provider === 'GoodCloud', 'should switch from the rate-limited service to the next one');
+    assert(served.busy === 1, `rate-limited service should be skipped while cooling down (hit ${served.busy}x)`);
+    console.log(`✓ fail-over: BusyCloud rate-limited → switched to GoodCloud; BusyCloud hit only ${served.busy}x then skipped while cooling down`);
+
+    // --- auto: easy task handled by the Assistant itself on a fast model ---
+    events.length = 0;
+    const easy = await orchestrator.run('auto', 'what is 2+2', ctx());
+    const r1 = events.find((e) => e.type === 'route');
+    assert(r1.mode === 'self' && easy.includes('easy answer'));
+    assert(events.find((e) => e.type === 'agent_start').tier === 'fast');
+    console.log('✓ auto easy task → Assistant answered itself:', easy, `(${events.find((e) => e.type === 'agent_model').model})`);
+
+    // --- auto: hard tasks escalate to the strongest models ---
+    for (const m of ['deep', 'team', 'debate', 'review']) {
+      calls = 0; events.length = 0;
       const c = ctx();
-      const out = await orchestrator.run('auto', 'test question', c);
+      const out = await orchestrator.run('auto', `HARD:${m} analyse our import costs`, c);
       const route = events.find((e) => e.type === 'route');
-      assert(route && route.mode === pick && c.chosenMode === pick, `auto should route to ${pick}`);
-      console.log(`✓ auto → ${pick}:`, out, '| agents:', events.filter((e) => e.type === 'agent_start').map((e) => e.name).join(', '));
+      assert(route.mode === m && c.chosenMode === m, `should escalate to ${m}`);
+      const later = events.filter((e) => e.type === 'agent_start').slice(1);
+      assert(later.every((e) => e.tier === 'power'), 'escalated agents use the power tier');
+      const usedModels = new Set(events.filter((e) => e.type === 'agent_model').slice(1).map((e) => e.model));
+      assert(usedModels.has('cloud-big-70b') && !usedModels.has('cloud-small-8b'), 'escalated agents use the strongest model');
+      console.log(`✓ auto hard task → escalated to ${m}:`, out.slice(0, 40), '| agents:', events.filter((e) => e.type === 'agent_start').map((e) => e.name).join(', '));
     }
+
+    // --- all cloud exhausted → this PC ---
+    cloudDown = true; router.resetCooldowns(); events.length = 0;
+    const before = served.local;
+    await orchestrator.run('direct', 'hello', ctx());
+    const picks = events.filter((e) => e.type === 'agent_model');
+    assert(picks.at(-1).kind === 'local' && served.local > before, 'should fall back to this PC');
+    console.log('✓ every cloud service exhausted → fell back to this PC:', picks.map((p) => `${p.provider}${p.after ? ` (${p.after})` : ''}`).join(' → '));
+    console.log('  status:', router.status().map((r) => `${r.name}=${r.state}`).join(', '));
+    cloudDown = false; router.resetCooldowns();
+
+    // --- private mode never touches the cloud ---
+    events.length = 0;
+    const g0 = served.good;
+    await orchestrator.run('direct', 'private question', ctx({ localOnly: true }));
+    assert(served.good === g0 && events.filter((e) => e.type === 'agent_model').every((e) => e.kind === 'local'));
+    console.log('✓ private mode stayed on this PC');
 
     // --- learning ---
     const saved = await brain.rememberFromTask('Find fries prices', 'Fries are FJD 3.10/kg landed.');
